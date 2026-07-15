@@ -201,6 +201,30 @@ def test_supported_geometry_builds_stl_and_watertight_report(tmp_path: Path) -> 
     assert operation_names.count("cut") >= 2
 
 
+def test_excluded_hole_is_skipped_instead_of_cut_in_s5(tmp_path: Path) -> None:
+    plan = _plan()
+    hole = next(item for item in plan["build_order"] if item["feature_type"] == "hole")
+    hole["disposition"] = "EXCLUDED_INCOMPLETE"
+    hole["needs_human_input"] = True
+
+    result = prevalidate_build(
+        plan,
+        tmp_path,
+        cq_module=_fake_cadquery(),
+        trimesh_module=False,
+    )
+
+    report = json.loads(result.report_path.read_text(encoding="utf-8"))
+    hole_trace = next(
+        item for item in report["feature_trace"] if item["feature_id"] == hole["feature_id"]
+    )
+    assert result.status == "flagged"
+    assert report["expected_hole_count"] == 0
+    assert report["built_hole_count"] == 0
+    assert hole_trace["operation"] == "excluded"
+    assert hole_trace["status"] == "skipped"
+
+
 def test_nonstraight_slot_is_hard_gated_in_s5(tmp_path: Path) -> None:
     plan = _plan()
     plan["build_order"] = [

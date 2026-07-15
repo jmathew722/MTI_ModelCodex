@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .step_policy import is_buildable_step, step_exclusion_reason
+
 
 class PrevalidationError(RuntimeError):
     """Raised only for an unusable build plan or explicitly requested strict mode."""
@@ -505,7 +507,11 @@ def summarize_build_plan(build_plan: Any) -> dict[str, Any]:
     steps = _steps(plan)
     counts = {"base": 0, "hole": 0, "cut": 0, "boss": 0, "unsupported": 0}
     expected_holes = 0
+    excluded_steps = 0
     for step in steps:
+        if not is_buildable_step(step):
+            excluded_steps += 1
+            continue
         operation = _operation(step)
         counts[operation] += 1
         if operation == "hole":
@@ -516,6 +522,7 @@ def summarize_build_plan(build_plan: Any) -> dict[str, Any]:
         "step_count": len(steps),
         "operation_counts": counts,
         "expected_hole_count": expected_holes,
+        "excluded_step_count": excluded_steps,
     }
 
 
@@ -667,11 +674,25 @@ def build_cadquery_model(build_plan: Any, *, cq_module: Any) -> tuple[Any, dict[
     max_z = base.thickness + sum(
         max(0.0, _boss_extrusion_height(step) or 0.0)
         for step in steps
-        if _operation(step) == "boss"
+        if is_buildable_step(step) and _operation(step) == "boss"
     )
     for index, step in enumerate(steps):
-        operation = _operation(step)
         feature_id = _feature_id(step, index)
+        exclusion_reason = step_exclusion_reason(step)
+        if exclusion_reason is not None:
+            skipped_features += 1
+            message = f"{feature_id}: excluded from automatic geometry because {exclusion_reason}"
+            warnings.append(message)
+            trace.append(
+                {
+                    "feature_id": feature_id,
+                    "operation": "excluded",
+                    "status": "skipped",
+                    "message": message,
+                }
+            )
+            continue
+        operation = _operation(step)
         if operation == "base":
             trace.append(
                 {

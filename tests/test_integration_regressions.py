@@ -161,8 +161,8 @@ def test_boss_and_blind_hole_macros_use_base_offset_geometry(tmp_path: Path) -> 
     blind = next(path.read_text(encoding="utf-8") for path in macros if "_H1_" in path.name)
     helpers = (part / "output" / "macros" / "00_setup.vba").read_text(encoding="utf-8")
 
-    assert '(CDbl("0.5") + CDbl("0.25")) * INCH_TO_M' in boss
-    assert 'D2P_CutBlind(swModel, CDbl("0.3") * INCH_TO_M, CDbl("0.5") * INCH_TO_M)' in blind
+    assert '(Val("0.5") + Val("0.25")) * INCH_TO_M' in boss
+    assert 'D2P_CutBlind(swModel, Val("0.3") * INCH_TO_M, Val("0.5") * INCH_TO_M)' in blind
     assert "False, 3, startOffsetM, False, False" in helpers
 
 

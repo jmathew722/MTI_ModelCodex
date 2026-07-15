@@ -19,6 +19,23 @@ def evidence_paths(part_dir: Path) -> list[Path]:
     renders = (part_dir / "renders").resolve()
     if not renders.is_dir():
         return []
+    manifest_path = part_dir / "output" / "render_manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            manifest = None
+        if isinstance(manifest, dict) and isinstance(manifest.get("evidence_paths"), list):
+            selected: list[Path] = []
+            for raw in manifest["evidence_paths"]:
+                candidate = (part_dir / str(raw)).resolve()
+                try:
+                    candidate.relative_to(renders)
+                except ValueError:
+                    continue
+                if candidate.is_file() and candidate.suffix.lower() == ".json":
+                    selected.append(candidate)
+            return sorted(set(selected), key=lambda item: item.name.casefold())
     paths: set[Path] = set()
     for pattern in _PATTERNS:
         for candidate in renders.glob(pattern):
@@ -53,6 +70,10 @@ def _compact(payload: Any) -> Any:
             if isinstance(lines, list) and len(lines) > 1000:
                 item["lines"] = lines[:1000]
                 item["lines_truncated"] = len(lines) - 1000
+            words = item.get("native_text_words")
+            if isinstance(words, list) and len(words) > 4000:
+                item["native_text_words"] = words[:4000]
+                item["native_text_words_prompt_truncated"] = len(words) - 4000
             compact_pages.append(item)
         result["pages"] = compact_pages
     return result

@@ -49,7 +49,12 @@ def atomic_write_json(path: Path, value: Any) -> None:
 
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    # Request-keyed artifact names can be long. Repeating the full target name
+    # in mkstemp's prefix crosses legacy Windows path limits even when the final
+    # path itself is valid, so retain only a short human hint plus a stable hash.
+    name_hash = hashlib.sha256(path.name.encode("utf-8")).hexdigest()[:12]
+    temp_prefix = f".{path.stem[:16]}.{name_hash}."
+    fd, temp_name = tempfile.mkstemp(prefix=temp_prefix, suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)

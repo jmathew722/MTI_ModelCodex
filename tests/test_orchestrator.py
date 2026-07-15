@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from pipeline.claude_extract import ExtractionSelection
 from pipeline.config import Settings
 from pipeline.io_utils import atomic_write_json, read_json
-from pipeline.orchestrator import run_part
+from pipeline.orchestrator import _render_stage, _resolution, run_part
 from pipeline.schema import (
     DrawingExtraction,
     Feature,
@@ -61,6 +61,70 @@ def _extraction(part_id: str) -> dict:
     ).model_dump(mode="json")
 
 
+def test_resolution_cache_rejects_a_schema_valid_tampered_build_plan(tmp_path: Path) -> None:
+    part_id = "CacheIntegrityPlate"
+    output = tmp_path / "output"
+    output.mkdir()
+    arguments = {
+        "structured_spec": {},
+        "arithmetic_chains": {},
+        "residual_findings": [],
+        "commit_mode": False,
+    }
+
+    _, original_plan, _, first_cached = _resolution(
+        _extraction(part_id), output, part_id, **arguments
+    )
+    assert first_cached is False
+    _, _, _, second_cached = _resolution(_extraction(part_id), output, part_id, **arguments)
+    assert second_cached is True
+
+    plan_path = output / f"{part_id}_build_plan.json"
+    tampered = read_json(plan_path)
+    tampered["build_order"][0]["operation"] = "schema-valid-but-wrong-operation"
+    atomic_write_json(plan_path, tampered)
+
+    _, recovered_plan, _, third_cached = _resolution(
+        _extraction(part_id), output, part_id, **arguments
+    )
+
+    assert third_cached is False
+    assert recovered_plan == original_plan
+    assert read_json(plan_path) == original_plan
+
+    (output / ".resolution_cache.json").write_text("{truncated", encoding="utf-8")
+    _, recovered_again, _, corrupt_cached = _resolution(
+        _extraction(part_id), output, part_id, **arguments
+    )
+    assert corrupt_cached is False
+    assert recovered_again == original_plan
+
+
+def test_corrupt_render_manifest_is_recomputed_as_a_cache_miss(tmp_path: Path) -> None:
+    part = tmp_path / "RenderCachePlate"
+    input_dir = part / "input"
+    renders = part / "renders"
+    output = part / "output"
+    input_dir.mkdir(parents=True)
+    renders.mkdir()
+    output.mkdir()
+    source = input_dir / "drawing.png"
+    Image.new("RGB", (160, 120), "white").save(source)
+    (output / "render_manifest.json").write_text("{truncated", encoding="utf-8")
+    settings = Settings(
+        parts_dir=tmp_path,
+        anthropic_api_key=None,
+        openai_api_key=None,
+        enable_solidworks_build=False,
+    )
+
+    render_paths, manifest, source_kind = _render_stage(part, [source], renders, output, settings)
+
+    assert source_kind == "rendered"
+    assert render_paths and all(path.is_file() for path in render_paths)
+    assert read_json(output / "render_manifest.json") == manifest
+
+
 def test_local_pipeline_from_immutable_extraction(tmp_path: Path) -> None:
     part_id = "GoldenPlate"
     part = tmp_path / part_id
@@ -97,7 +161,7 @@ def test_local_pipeline_from_immutable_extraction(tmp_path: Path) -> None:
     events: list[dict] = []
     result = run_part(
         part_id,
-        {"reuse_extraction": True},
+        {"reuse_extraction": True, "allow_unbound_extraction_reuse": True},
         events.append,
         settings,
     )
@@ -167,7 +231,11 @@ def test_existing_solidworks_session_refusal_becomes_manual_handoff(
         enable_solidworks_build=True,
     )
 
-    result = run_part(part_id, {"reuse_extraction": True}, settings=settings)
+    result = run_part(
+        part_id,
+        {"reuse_extraction": True, "allow_unbound_extraction_reuse": True},
+        settings=settings,
+    )
     state = read_json(part / "output" / "pipeline_state.json")
     macro_result = read_json(part / "output" / "macros" / "logs" / "macro_result.json")
 
@@ -192,6 +260,7 @@ def test_versioned_s1_artifact_remains_active_with_request_provenance(
     canonical_path = part / "output" / f"{part_id}_extraction.json"
     canonical = _extraction(part_id)
     atomic_write_json(canonical_path, canonical)
+    (part / "output" / "extraction_source.json").write_text("{truncated", encoding="utf-8")
     versioned = {
         **canonical,
         "part_name": "request-keyed-result",
@@ -271,6 +340,8 @@ def test_versioned_s1_artifact_remains_active_with_request_provenance(
     assert state["active_extraction"]["provenance"]["cache_key"] == cache_key
     assert source["active"]["artifact"] == artifact
     assert source["versions"][cache_key]["artifact"] == artifact
+    assert "canonical" not in source
+    assert "input_hash" not in source
     assert arbitration["base_extraction_artifact"] == artifact
     assert arbitration["active_extraction_artifact"] == artifact
     assert review_findings[0]["region"] == [0.585, 0.26, 0.655, 0.42]
@@ -332,7 +403,11 @@ def test_direct_cad_is_hash_bound_and_promoted_only_after_s7(tmp_path: Path, mon
         enable_solidworks_build=True,
     )
 
-    result = run_part(part_id, {"reuse_extraction": True}, settings=settings)
+    result = run_part(
+        part_id,
+        {"reuse_extraction": True, "allow_unbound_extraction_reuse": True},
+        settings=settings,
+    )
 
     provenance = read_json(part / "output" / "cad_artifact_provenance.json")
     assert result["sldprt"].endswith(f"{part_id}.SLDPRT")
@@ -345,3 +420,12 @@ def test_direct_cad_is_hash_bound_and_promoted_only_after_s7(tmp_path: Path, mon
     assert provenance["prevalidation_stl"]["provisional"] is True
     assert provenance["final_stl"]["verified"] is True
     assert provenance["final_stl"]["verification_status"] == "passed"
+
+    monkeypatch.setattr(
+        "pipeline.orchestrator.mark_cad_artifact_verification",
+        lambda *args, **kwargs: None,
+    )
+    unbound = run_part(part_id, {"reuse_extraction": True}, settings=settings)
+    assert unbound["status"] == "FAILED"
+    assert unbound["stl"] is None and unbound["sldprt"] is None
+    assert unbound["stages"]["S7"]["status"] == "failed"

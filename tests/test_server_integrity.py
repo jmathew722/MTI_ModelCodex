@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 from pipeline.config import Settings
 from server.app import create_app
-from server.sessions import registry
+from server.routes.pipeline import _run_in_background
+from server.sessions import RunConflictError, registry
 
 
 def _part(root: Path, name: str | None = None) -> tuple[str, Path]:
@@ -128,6 +131,28 @@ def test_summary_counts_open_review_and_verification_flags(tmp_path: Path) -> No
     }
 
 
+def test_summary_uses_the_audited_active_extraction_version(tmp_path: Path) -> None:
+    part_id, part = _part(tmp_path)
+    output = part / "output"
+    canonical = {"features": [{"feature_id": "OLD"}], "dimensions": []}
+    active = {"features": [{"feature_id": "ACTIVE"}], "dimensions": []}
+    artifact = f"extractions/{part_id}_extraction_new.json"
+    _write_json(output / f"{part_id}_extraction.json", canonical)
+    _write_json(output / artifact, active)
+    _write_json(
+        output / "extraction_source.json",
+        {"active": {"artifact": artifact, "run_id": "current-run"}},
+    )
+
+    app = create_app(settings=_settings(tmp_path), ui_dir=tmp_path / "ui")
+    with TestClient(app) as client:
+        payload = client.get(f"/api/parts/{part_id}/summary").json()
+
+    assert payload["extraction"]["features"][0]["feature_id"] == "ACTIVE"
+    assert payload["extraction_raw"]["features"][0]["feature_id"] == "ACTIVE"
+    assert payload["extraction_canonical"]["features"][0]["feature_id"] == "OLD"
+
+
 def test_duplicate_active_part_run_is_rejected(tmp_path: Path, monkeypatch) -> None:
     part_id, _ = _part(tmp_path)
     release = threading.Event()
@@ -150,6 +175,168 @@ def test_duplicate_active_part_run_is_rejected(tmp_path: Path, monkeypatch) -> N
 
         release.set()
         assert _wait_for_terminal(client, first.json()["run_id"])["terminal"] is True
+
+
+def test_cancelling_background_run_waits_for_sync_worker_before_unlocking(
+    tmp_path: Path, monkeypatch
+) -> None:
+    part_id, _ = _part(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def blocking_run_part(**kwargs):
+        assert kwargs["part_id"] == part_id
+        entered.set()
+        try:
+            release.wait(timeout=5)
+        finally:
+            exited.set()
+        return {"status": "READY"}
+
+    monkeypatch.setattr("pipeline.orchestrator.run_part", blocking_run_part)
+
+    async def exercise() -> None:
+        run_id = registry.create([part_id], {})
+        task = asyncio.create_task(_run_in_background(run_id, [part_id], {}, _settings(tmp_path)))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            task.cancel()
+            await asyncio.sleep(0.02)
+
+            assert not task.done()
+            assert registry.active_run(part_id) == run_id
+            try:
+                registry.create([part_id], {})
+            except RunConflictError as exc:
+                assert exc.conflicts == {part_id: run_id}
+            else:
+                raise AssertionError("cancelled wrapper released a still-running worker")
+        finally:
+            release.set()
+
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("background task did not propagate cancellation")
+
+        assert exited.is_set()
+        assert registry.active_run(part_id) is None
+        snapshot = registry.get(run_id)
+        assert snapshot is not None and snapshot["terminal"] is True
+        assert snapshot["status"] == "failed"
+
+    asyncio.run(exercise())
+
+
+def test_conversion_mutation_lease_blocks_concurrent_run_until_worker_exits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    part_id, part = _part(tmp_path)
+    (part / "input" / "drawing.dxf").write_text("0\nEOF\n", encoding="ascii")
+    entered = threading.Event()
+    release = threading.Event()
+    responses: dict[str, object] = {}
+    request_errors: list[BaseException] = []
+
+    def blocking_render_input(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return SimpleNamespace(
+            status="ready",
+            renders=(),
+            warnings=(),
+            manual_instructions=None,
+            needs_manual_conversion=False,
+        )
+
+    monkeypatch.setattr("pipeline.render.render_input", blocking_render_input)
+    monkeypatch.setattr("pipeline.orchestrator.run_part", lambda **kwargs: {"status": "READY"})
+    app = create_app(settings=_settings(tmp_path), ui_dir=tmp_path / "ui")
+
+    with TestClient(app) as client:
+
+        def convert() -> None:
+            try:
+                responses["conversion"] = client.post(
+                    "/api/convert-dwg",
+                    json={"part_id": part_id, "filename": "drawing.dxf"},
+                )
+            except BaseException as exc:
+                request_errors.append(exc)
+
+        thread = threading.Thread(target=convert, daemon=True)
+        thread.start()
+        try:
+            assert entered.wait(timeout=2)
+
+            blocked_run = client.post("/api/run", json={"part_id": part_id})
+            assert blocked_run.status_code == 409
+            detail = blocked_run.json()["detail"]
+            assert detail["conflicts"] == {}
+            assert detail["mutation_conflicts"] == {part_id: "drawing conversion"}
+            assert detail["busy_parts"] == [part_id]
+            assert detail["active_run_ids"] == []
+
+            blocked_mutation = client.patch(
+                f"/api/parts/{part_id}", json={"name": "Overlapping rename"}
+            )
+            assert blocked_mutation.status_code == 409
+            assert blocked_mutation.json()["detail"]["active_mutation"] == "drawing conversion"
+        finally:
+            release.set()
+            thread.join(timeout=2)
+
+        assert not thread.is_alive()
+        assert request_errors == []
+        conversion = responses.get("conversion")
+        assert conversion is not None and conversion.status_code == 200
+
+        accepted = client.post("/api/run", json={"part_id": part_id})
+        assert accepted.status_code == 202
+        _wait_for_terminal(client, accepted.json()["run_id"])
+
+
+def test_local_api_blocks_cross_site_mutations_and_unknown_run_options(
+    tmp_path: Path, monkeypatch
+) -> None:
+    part_id, _ = _part(tmp_path)
+    monkeypatch.setattr("pipeline.orchestrator.run_part", lambda **kwargs: {"status": "READY"})
+    app = create_app(settings=_settings(tmp_path), ui_dir=tmp_path / "ui")
+    with TestClient(app) as client:
+        cross_site = client.post(
+            "/api/run",
+            json={"part_id": part_id},
+            headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+        )
+        assert cross_site.status_code == 403
+
+        rebound = client.get("/api/health", headers={"Host": "evil.example"})
+        assert rebound.status_code == 400
+
+        wrong_media = client.post(
+            "/api/run",
+            content=json.dumps({"part_id": part_id}),
+            headers={"Content-Type": "text/plain"},
+        )
+        assert wrong_media.status_code == 415
+
+        unknown = client.post(
+            "/api/run",
+            json={"part_id": part_id, "options": {"structured_spec": {"width": 99}}},
+        )
+        assert unknown.status_code == 422
+        assert "structured_spec" in unknown.json()["detail"]
+
+        same_origin = client.post(
+            "/api/run",
+            json={"part_id": part_id},
+            headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert same_origin.status_code == 202
+        _wait_for_terminal(client, same_origin.json()["run_id"])
 
 
 def test_parts_dir_override_is_passed_to_orchestrator(tmp_path: Path, monkeypatch) -> None:

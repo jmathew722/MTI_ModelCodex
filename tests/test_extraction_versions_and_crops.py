@@ -181,6 +181,182 @@ def test_nonreuse_does_not_silently_fall_back_to_unkeyed_canonical(tmp_path: Pat
         )
 
 
+def test_unbound_crash_window_canonical_cannot_be_reused_for_changed_input(
+    tmp_path: Path,
+) -> None:
+    part = tmp_path / "VersionedPlate"
+    output = part / "output"
+    output.mkdir(parents=True)
+    render = part / "render.png"
+    Image.new("RGB", (100, 100), "white").save(render)
+    canonical = DrawingExtraction(part_id=part.name).model_dump(mode="json")
+    atomic_write_json(output / f"{part.name}_extraction.json", canonical)
+
+    with pytest.raises(ExtractionUnavailable, match="no trustworthy input binding"):
+        select_extraction(
+            part,
+            [render],
+            reuse_existing=True,
+            settings=Settings(
+                parts_dir=tmp_path,
+                anthropic_api_key=None,
+                openai_api_key=None,
+            ),
+            input_hash="changed-input",
+        )
+
+
+def test_synthetic_legacy_assumed_current_record_is_not_a_trustworthy_binding(
+    tmp_path: Path,
+) -> None:
+    part = tmp_path / "VersionedPlate"
+    output = part / "output"
+    output.mkdir(parents=True)
+    render = part / "render.png"
+    Image.new("RGB", (100, 100), "white").save(render)
+    canonical_path = output / f"{part.name}_extraction.json"
+    atomic_write_json(
+        canonical_path,
+        DrawingExtraction(part_id=part.name).model_dump(mode="json"),
+    )
+    atomic_write_json(
+        output / "extraction_source.json",
+        {
+            "input_hash": "current-input",
+            "canonical": {
+                "artifact": canonical_path.name,
+                "input_hash": "current-input",
+                "provenance_status": "legacy_artifact_assumed_current",
+            },
+        },
+    )
+
+    with pytest.raises(ExtractionUnavailable, match="no trustworthy input binding"):
+        select_extraction(
+            part,
+            [render],
+            reuse_existing=True,
+            settings=Settings(
+                parts_dir=tmp_path,
+                anthropic_api_key=None,
+                openai_api_key=None,
+            ),
+            input_hash="current-input",
+        )
+
+
+def test_wrong_part_provider_and_canonical_payloads_are_rejected(tmp_path: Path) -> None:
+    part = tmp_path / "CorrectPart"
+    output = part / "output"
+    output.mkdir(parents=True)
+    render = part / "render.png"
+    Image.new("RGB", (100, 100), "white").save(render)
+    messages = _FakeMessages()
+
+    with pytest.raises(ExtractionUnavailable, match="does not match workspace"):
+        select_extraction(
+            part,
+            [render],
+            settings=_settings(tmp_path),
+            client=SimpleNamespace(messages=messages),
+            input_hash="input-a",
+        )
+    assert not (output / "CorrectPart_extraction.json").exists()
+
+    wrong = DrawingExtraction(part_id="DifferentPart").model_dump(mode="json")
+    atomic_write_json(output / "CorrectPart_extraction.json", wrong)
+    with pytest.raises(ExtractionUnavailable, match="does not match workspace"):
+        select_extraction(
+            part,
+            [render],
+            reuse_existing=True,
+            allow_unbound_reuse=True,
+            settings=Settings(
+                parts_dir=tmp_path,
+                anthropic_api_key=None,
+                openai_api_key=None,
+            ),
+            input_hash="input-a",
+        )
+
+
+def test_version_cache_repairs_missing_canonical_after_interrupted_publication(
+    tmp_path: Path,
+) -> None:
+    part = tmp_path / "VersionedPlate"
+    (part / "output").mkdir(parents=True)
+    render = part / "render.png"
+    Image.new("RGB", (100, 100), "white").save(render)
+    messages = _FakeMessages()
+    client = SimpleNamespace(messages=messages)
+    settings = _settings(tmp_path)
+
+    first = select_extraction(
+        part,
+        [render],
+        settings=settings,
+        client=client,
+        input_hash="stable-input",
+    )
+    canonical = first.canonical_path
+    expected = first.extraction
+    canonical.unlink()
+
+    recovered = select_extraction(
+        part,
+        [render],
+        settings=settings,
+        client=client,
+        input_hash="stable-input",
+    )
+
+    assert recovered.source == "version_cache"
+    assert recovered.canonical_path == canonical
+    assert read_json(canonical) == expected
+    assert len(messages.calls) == 1
+
+
+def test_tampered_extraction_caches_are_recomputed_without_overwriting_canonical(
+    tmp_path: Path,
+) -> None:
+    part = tmp_path / "VersionedPlate"
+    (part / "output").mkdir(parents=True)
+    render = part / "render.png"
+    Image.new("RGB", (100, 100), "white").save(render)
+    messages = _FakeMessages()
+    client = SimpleNamespace(messages=messages)
+    settings = _settings(tmp_path)
+
+    first = select_extraction(
+        part,
+        [render],
+        settings=settings,
+        client=client,
+        input_hash="stable-input",
+    )
+    canonical_before = first.canonical_path.read_bytes()
+    replacement = DrawingExtraction(
+        part_id=part.name,
+        dimensions=[Dimension(dimension_id="WRONG", value=999.0)],
+    ).model_dump(mode="json")
+    request_cache = part / "output" / ".extraction_cache" / f"{first.cache_key}.json"
+    atomic_write_json(first.artifact_path, replacement)
+    atomic_write_json(request_cache, replacement)
+
+    recovered = select_extraction(
+        part,
+        [render],
+        settings=settings,
+        client=client,
+        input_hash="stable-input",
+    )
+
+    assert recovered.source == "provider"
+    assert recovered.extraction["dimensions"][0]["value"] == 2.0
+    assert len(messages.calls) == 2
+    assert first.canonical_path.read_bytes() == canonical_before
+
+
 def test_source_sheet_regions_are_remapped_for_view_crops_without_mutating_s1(
     tmp_path: Path,
 ) -> None:
@@ -276,3 +452,31 @@ def test_source_sheet_regions_are_remapped_for_view_crops_without_mutating_s1(
     assert canonical_findings[0]["logical_view_id"] == "right side"
     assert canonical_findings[0]["crop_view_id"] == "right_side"
     assert canonical_findings[0]["coordinate_frame"] == "source_render_normalized"
+
+
+def test_multi_render_findings_keep_their_own_source_frame(tmp_path: Path) -> None:
+    front = tmp_path / "front.png"
+    side = tmp_path / "side.png"
+    front.write_bytes(b"front")
+    side.write_bytes(b"side")
+
+    canonical = _canonicalize_review_findings(
+        [
+            {"id": "side-finding", "view_id": "side", "region": [0.1, 0.2, 0.3, 0.4]},
+            {"id": "unknown-finding", "view_id": "invented", "region": [0, 0, 1, 1]},
+        ],
+        {},
+        source_render=front,
+        full_sheet_render=front,
+        render_lookup={"front": front, "side": side},
+    )
+
+    assert canonical[0]["view_id"] == "side"
+    assert canonical[0]["source_view_id"] == "side"
+    assert canonical[0]["source_render"] == "side.png"
+    assert canonical[0]["region"] == [0.1, 0.2, 0.3, 0.4]
+    assert canonical[0]["coordinate_frame"] == "source_render_normalized"
+    assert canonical[1]["view_id"] == "invented"
+    assert canonical[1]["coordinate_frame"] == "unresolved_source_render"
+    assert "region" not in canonical[1]
+    assert "source_render" not in canonical[1]

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
 from typing import Any
@@ -133,6 +136,49 @@ def require_part_idle(part_id: str) -> None:
         )
 
 
+@contextmanager
+def part_mutation_lease(part_id: str, operation: str) -> Iterator[None]:
+    """Translate an atomic registry mutation lease into stable HTTP conflicts."""
+
+    from server.sessions import PartMutationConflictError, registry
+
+    try:
+        with registry.mutation_lease(part_id, operation):
+            yield
+    except PartMutationConflictError as exc:
+        detail: dict[str, Any] = {
+            "message": str(exc),
+            "part_id": exc.part_id,
+        }
+        if exc.active_run_id is not None:
+            detail["active_run_id"] = exc.active_run_id
+        if exc.active_mutation is not None:
+            detail["active_mutation"] = exc.active_mutation
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=detail) from exc
+
+
+async def run_sync_to_completion(function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Run blocking mutation work without abandoning its thread on cancellation."""
+
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if worker.done() and not worker.cancelled():
+            try:
+                worker.result()
+            except BaseException:
+                pass
+        raise
+
+
 def public_settings(settings: Any) -> dict[str, Any]:
     public = getattr(settings, "public_dict", None)
     if callable(public):
@@ -155,8 +201,10 @@ def public_settings(settings: Any) -> dict[str, Any]:
 __all__ = [
     "get_app_settings",
     "get_parts_root",
+    "part_mutation_lease",
     "public_settings",
     "require_part_idle",
+    "run_sync_to_completion",
     "safe_child",
     "safe_part_dir",
     "settings_with_parts_root",

@@ -23,6 +23,7 @@ from .prevalidate import (
     extract_base_geometry,
     feature_positions,
 )
+from .step_policy import step_exclusion_reason
 
 VERDICTS = frozenset({"OK", "MISSING", "MISPLACED", "WRONG_SIZE", "EXTRA", "UNMEASURABLE"})
 _STL_UNIT_SCALES_TO_INCHES: tuple[tuple[str, float], ...] = (
@@ -1046,8 +1047,23 @@ def verify_model(
         section_cache: dict[float, list[dict[str, Any]] | None] = {}
         expected_holes: list[tuple[float, float, float]] = []
         for index, step in enumerate(_steps(plan)):
-            operation = _operation(step)
             feature_id = _feature_id(step, index)
+            exclusion_reason = step_exclusion_reason(step)
+            if exclusion_reason is not None:
+                checks.append(
+                    {
+                        "check_id": f"{feature_id}__excluded",
+                        "feature_id": feature_id,
+                        "kind": "excluded",
+                        "verdict": "OK",
+                        "severity": "INFO",
+                        "status": "SKIPPED",
+                        "expected": "no automatic geometry",
+                        "message": f"Geometry check skipped because {exclusion_reason}",
+                    }
+                )
+                continue
+            operation = _operation(step)
             if operation == "hole":
                 item_checks, item_expected = _verify_hole(
                     mesh, step, feature_id, base, bounds, config, section_cache

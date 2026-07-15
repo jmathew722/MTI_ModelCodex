@@ -27,8 +27,24 @@ def _bool(value: Any, default: bool) -> bool:
 
 def _options(payload: Mapping[str, Any], settings: Any) -> dict[str, Any]:
     supplied = payload.get("options")
-    result = dict(supplied) if isinstance(supplied, Mapping) else {}
-    for key in ("commit_mode", "strict_gate", "arbitration_rounds", "reuse_extraction"):
+    if supplied is not None and not isinstance(supplied, Mapping):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "options must be an object")
+    allowed = {
+        "commit_mode",
+        "strict_gate",
+        "arbitration_rounds",
+        "reuse_extraction",
+        "allow_unbound_extraction_reuse",
+        "enable_solidworks_build",
+    }
+    unknown = sorted(str(key) for key in (supplied or {}) if str(key) not in allowed)
+    if unknown:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"Unknown run option(s): {', '.join(unknown)}",
+        )
+    result = dict(supplied or {})
+    for key in allowed:
         if key in payload and key not in result:
             result[key] = payload[key]
     result["commit_mode"] = _bool(
@@ -38,17 +54,24 @@ def _options(payload: Mapping[str, Any], settings: Any) -> dict[str, Any]:
         result.get("strict_gate"), bool(getattr(settings, "strict_gate", False))
     )
     result["reuse_extraction"] = _bool(result.get("reuse_extraction"), True)
+    result["allow_unbound_extraction_reuse"] = _bool(
+        result.get("allow_unbound_extraction_reuse"), False
+    )
+    result["enable_solidworks_build"] = _bool(
+        result.get("enable_solidworks_build"),
+        bool(getattr(settings, "enable_solidworks_build", False)),
+    )
     try:
         rounds = int(
             result.get("arbitration_rounds", getattr(settings, "arbitration_max_rounds", 2))
         )
     except (TypeError, ValueError) as exc:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, "arbitration_rounds must be an integer"
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "arbitration_rounds must be an integer"
         ) from exc
     if not 0 <= rounds <= 5:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, "arbitration_rounds must be between 0 and 5"
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "arbitration_rounds must be between 0 and 5"
         )
     result["arbitration_rounds"] = rounds
     # Preserve the command-line concept while using one canonical UI setting.
@@ -71,7 +94,7 @@ def _part_ids(request: Request, payload: Mapping[str, Any]) -> list[str]:
         ids = [part_id] if part_id else []
     if not ids:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, "Add or select a part before running"
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Add or select a part before running"
         )
     for part_id in ids:
         safe_part_dir(request, part_id)
@@ -180,7 +203,34 @@ async def _invoke_run_part(
         kwargs = requested
     if inspect.iscoroutinefunction(run_part):
         return await run_part(**kwargs)
-    result = await asyncio.to_thread(run_part, **kwargs)
+    # Cancelling an await of ``to_thread`` does not stop the underlying thread.
+    # Keep a separately shielded task for the worker and defer cancellation
+    # until it has actually exited.  Otherwise lifespan shutdown could run the
+    # registry cleanup, release the part reservation, and permit a second run
+    # while the first worker was still writing the same workspace.
+    worker = asyncio.create_task(
+        asyncio.to_thread(run_part, **kwargs),
+        name=f"draw2part-worker-{part_id}",
+    )
+    try:
+        result = await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # A second cancellation must not pierce the shield either.  Drain the
+        # worker outcome so no exception is left unobserved, then propagate the
+        # original cancellation to the background-run wrapper.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if worker.done() and not worker.cancelled():
+            try:
+                worker.result()
+            except BaseException:
+                pass
+        raise
     return await result if inspect.isawaitable(result) else result
 
 
@@ -227,6 +277,23 @@ async def _run_in_background(
                 registry.finish_part(run_id, part_id, result)
             except Exception as exc:  # surfaced through SSE, never lost in a task
                 registry.fail_part(run_id, part_id, exc)
+    except asyncio.CancelledError:
+        # _invoke_run_part defers this branch until any synchronous worker has
+        # stopped.  Only then is it safe for ``finally`` to release reservations.
+        snapshot = registry.get(run_id) or {}
+        results = snapshot.get("results", {})
+        errors = snapshot.get("errors", [])
+        failed_parts = {
+            str(item.get("part_id") or "") for item in errors if isinstance(item, Mapping)
+        }
+        for part_id in part_ids:
+            if part_id not in results and part_id not in failed_parts:
+                registry.fail_part(
+                    run_id,
+                    part_id,
+                    "Pipeline task was cancelled after its active worker stopped",
+                )
+        raise
     except Exception as exc:
         for part_id in part_ids:
             snapshot = registry.get(run_id) or {}
@@ -238,12 +305,15 @@ async def _run_in_background(
 
 @router.post("/run", status_code=status.HTTP_202_ACCEPTED)
 async def run_pipeline(request: Request) -> dict[str, Any]:
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip().casefold()
+    if content_type != "application/json":
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Expected application/json")
     try:
         payload = await request.json()
     except Exception as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Expected a JSON run request") from exc
     if not isinstance(payload, Mapping):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Run request must be an object")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Run request must be an object")
     settings = get_app_settings(request)
     ids = _part_ids(request, payload)
     options = _options(payload, settings)
@@ -251,11 +321,14 @@ async def run_pipeline(request: Request) -> dict[str, Any]:
         run_id = registry.create(ids, options)
     except RunConflictError as exc:
         active_runs = sorted(set(exc.conflicts.values()))
+        busy_parts = sorted({*exc.conflicts, *exc.mutation_conflicts})
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             detail={
                 "message": str(exc),
                 "conflicts": exc.conflicts,
+                "mutation_conflicts": exc.mutation_conflicts,
+                "busy_parts": busy_parts,
                 "active_run_ids": active_runs,
             },
         ) from exc

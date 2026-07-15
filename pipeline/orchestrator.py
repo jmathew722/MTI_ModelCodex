@@ -8,6 +8,7 @@ same event dictionaries consumed by the FastAPI SSE bridge.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import re
@@ -29,10 +30,11 @@ from pipeline.ingest import SUPPORTED_EXTENSIONS, validate_part_id
 from pipeline.io_utils import atomic_write_json, atomic_write_text, content_hash, read_json
 from pipeline.ocr_check import run_ocr_check
 from pipeline.prevalidate import prevalidate_build
-from pipeline.render import render_inputs
+from pipeline.render import RENDER_PIPELINE_VERSION, render_inputs
 from pipeline.resolver import resolve_pipeline
 from pipeline.review import generate_engineering_review
-from pipeline.schema import BuildPlan, DrawingExtraction, ResolutionResult
+from pipeline.schema import BuildPlan, DispositionRecord, DrawingExtraction, ResolutionResult
+from pipeline.sequencer import deterministic_hash, make_build_plan
 from pipeline.sw_build import (
     SolidWorksBuildError,
     bind_cad_artifact_provenance,
@@ -252,16 +254,49 @@ def _input_files(input_dir: Path) -> list[Path]:
 
 def _safe_manifest_renders(part_dir: Path, payload: Mapping[str, Any]) -> list[Path]:
     result: list[Path] = []
+    render_hashes = payload.get("render_sha256")
+    if not isinstance(render_hashes, Mapping):
+        return []
     for raw in payload.get("render_paths", []):
-        candidate = (part_dir / str(raw)).resolve()
+        relative = str(raw).replace("\\", "/")
+        candidate = (part_dir / relative).resolve()
         try:
             candidate.relative_to(part_dir.resolve())
         except ValueError:
             return []
         if not candidate.is_file() or candidate.suffix.lower() != ".png":
             return []
+        expected = str(render_hashes.get(relative) or "")
+        if not expected or _file_sha256(candidate) != expected:
+            return []
         result.append(candidate)
+    evidence_hashes = payload.get("evidence_sha256", {})
+    if not isinstance(evidence_hashes, Mapping):
+        return []
+    for raw in payload.get("evidence_paths", []):
+        relative = str(raw).replace("\\", "/")
+        candidate = (part_dir / relative).resolve()
+        try:
+            candidate.relative_to(part_dir.resolve())
+        except ValueError:
+            return []
+        expected = str(evidence_hashes.get(relative) or "")
+        if (
+            not candidate.is_file()
+            or candidate.suffix.lower() != ".json"
+            or not expected
+            or _file_sha256(candidate) != expected
+        ):
+            return []
     return result
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _render_stage(
@@ -274,12 +309,18 @@ def _render_stage(
     input_digest = content_hash(
         *inputs,
         {
+            "render_pipeline_version": RENDER_PIPELINE_VERSION,
             "max_image_long_edge": settings.max_image_long_edge,
+            "cap_pdf_long_edge": settings.cap_pdf_long_edge,
+            "max_pdf_pages": settings.max_pdf_pages,
             "oda_converter": str(settings.oda_converter),
         },
     )
     manifest_path = output_dir / "render_manifest.json"
-    manifest = read_json(manifest_path, {})
+    try:
+        manifest = read_json(manifest_path, {})
+    except (OSError, UnicodeError, TypeError, ValueError):
+        manifest = {}
     if isinstance(manifest, Mapping) and manifest.get("input_hash") == input_digest:
         cached = _safe_manifest_renders(part_dir, manifest)
         if cached:
@@ -287,10 +328,25 @@ def _render_stage(
 
     results = render_inputs(inputs, renders_dir, settings=settings)
     render_paths = [artifact.path for result in results for artifact in result.renders]
+    evidence_paths = [
+        result.vector_metadata_path for result in results if result.vector_metadata_path is not None
+    ]
+    relative_renders = [path.relative_to(part_dir).as_posix() for path in render_paths]
+    relative_evidence = [path.relative_to(part_dir).as_posix() for path in evidence_paths]
     payload = {
         "input_hash": input_digest,
+        "render_pipeline_version": RENDER_PIPELINE_VERSION,
         "inputs": [str(path.relative_to(part_dir)) for path in inputs],
-        "render_paths": [str(path.relative_to(part_dir)) for path in render_paths],
+        "render_paths": relative_renders,
+        "render_sha256": {
+            relative: _file_sha256(path)
+            for relative, path in zip(relative_renders, render_paths, strict=True)
+        },
+        "evidence_paths": relative_evidence,
+        "evidence_sha256": {
+            relative: _file_sha256(path)
+            for relative, path in zip(relative_evidence, evidence_paths, strict=True)
+        },
         "results": [result.as_dict() for result in results],
         "manual_required": [
             result.manual_instructions for result in results if result.needs_manual_conversion
@@ -574,6 +630,7 @@ def _canonicalize_review_findings(
     *,
     source_render: Path,
     full_sheet_render: Path,
+    render_lookup: Mapping[str, Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Persist findings in the full-sheet frame used by the UI.
 
@@ -583,10 +640,14 @@ def _canonicalize_review_findings(
     """
 
     inverse = {str(frame["review_view_id"]): frame for frame in frames.values()}
+    lookup = dict(render_lookup or {})
+    lookup[source_render.stem] = source_render
+    lookup[full_sheet_render.stem] = source_render
     canonical = copy.deepcopy(findings)
     for finding in canonical:
         review_view_id = str(finding.get("view_id") or "")
         frame = inverse.get(review_view_id)
+        owning_render = source_render
         if frame is not None:
             if "region" in finding:
                 mapped = _source_region_from_crop(finding.get("region"), frame)
@@ -596,14 +657,25 @@ def _canonicalize_review_findings(
                     finding["region"] = mapped
             finding["logical_view_id"] = frame["source_view_id"]
             finding["crop_view_id"] = review_view_id
-        elif frames and review_view_id not in {source_render.stem, full_sheet_render.stem}:
+        elif review_view_id in lookup:
+            owning_render = lookup[review_view_id]
+        elif (frames or len(lookup) > 1) and review_view_id not in {
+            source_render.stem,
+            full_sheet_render.stem,
+        }:
             # The model did not identify which supplied image owns this region;
             # suppress an unsafe thumbnail rather than misplace the rectangle.
             finding.pop("region", None)
-        finding["view_id"] = source_render.stem
-        finding["source_view_id"] = source_render.stem
+            unresolved_id = review_view_id or "unresolved_view"
+            finding["view_id"] = unresolved_id
+            finding["source_view_id"] = unresolved_id
+            finding["coordinate_frame"] = "unresolved_source_render"
+            finding.pop("source_render", None)
+            continue
+        finding["view_id"] = owning_render.stem
+        finding["source_view_id"] = owning_render.stem
         finding["coordinate_frame"] = "source_render_normalized"
-        finding["source_render"] = source_render.name
+        finding["source_render"] = owning_render.name
     return canonical
 
 
@@ -694,18 +766,52 @@ def _resolution(
     resolved_path = output_dir / f"{part_id}_resolved.json"
     plan_path = output_dir / f"{part_id}_build_plan.json"
     dispositions_path = output_dir / f"{part_id}_dispositions.json"
-    cache = read_json(cache_path, {})
+    try:
+        cache = read_json(cache_path, {})
+    except (OSError, UnicodeError, TypeError, ValueError):
+        cache = {}
     if (
         isinstance(cache, Mapping)
         and cache.get("key") == cache_key
+        and isinstance(cache.get("artifacts"), Mapping)
         and resolved_path.is_file()
         and plan_path.is_file()
         and dispositions_path.is_file()
     ):
-        resolved = ResolutionResult.model_validate(read_json(resolved_path)).model_dump(mode="json")
-        plan = BuildPlan.model_validate(read_json(plan_path)).model_dump(mode="json")
-        dispositions = read_json(dispositions_path, [])
-        return resolved, plan, dispositions, True
+        expected_hashes = cache["artifacts"]
+        paths = {
+            "resolved": resolved_path,
+            "build_plan": plan_path,
+            "dispositions": dispositions_path,
+        }
+        hashes_match = all(
+            isinstance(expected_hashes.get(name), str)
+            and _file_sha256(path) == expected_hashes[name]
+            for name, path in paths.items()
+        )
+        if hashes_match:
+            try:
+                resolved_model = ResolutionResult.model_validate(read_json(resolved_path))
+                plan_model = BuildPlan.model_validate(read_json(plan_path))
+                disposition_models = [
+                    DispositionRecord.model_validate(item)
+                    for item in read_json(dispositions_path, [])
+                ]
+                rebuilt_plan = make_build_plan(resolved_model)
+                plan_hash = deterministic_hash(plan_model)
+                plan_is_consistent = (
+                    bool(plan_model.deterministic_hash)
+                    and plan_model.deterministic_hash == plan_hash
+                    and plan_model.model_dump(mode="json") == rebuilt_plan.model_dump(mode="json")
+                    and cache.get("build_plan_hash") == plan_hash
+                )
+            except (TypeError, ValueError):
+                plan_is_consistent = False
+            if plan_is_consistent:
+                resolved = resolved_model.model_dump(mode="json")
+                plan = plan_model.model_dump(mode="json")
+                dispositions = [item.model_dump(mode="json") for item in disposition_models]
+                return resolved, plan, dispositions, True
 
     bundle = resolve_pipeline(
         extraction,
@@ -720,7 +826,18 @@ def _resolution(
     atomic_write_json(resolved_path, resolved)
     atomic_write_json(plan_path, plan)
     atomic_write_json(dispositions_path, dispositions)
-    atomic_write_json(cache_path, {"key": cache_key})
+    atomic_write_json(
+        cache_path,
+        {
+            "key": cache_key,
+            "build_plan_hash": plan.get("deterministic_hash"),
+            "artifacts": {
+                "resolved": _file_sha256(resolved_path),
+                "build_plan": _file_sha256(plan_path),
+                "dispositions": _file_sha256(dispositions_path),
+            },
+        },
+    )
     return resolved, plan, dispositions, False
 
 
@@ -889,7 +1006,10 @@ def run_part(
             must_meet_path.read_text(encoding="utf-8-sig") if must_meet_path.is_file() else ""
         )
         source_path = output_dir / "extraction_source.json"
-        source_record = read_json(source_path, {})
+        try:
+            source_record = read_json(source_path, {})
+        except (OSError, UnicodeError, TypeError, ValueError):
+            source_record = {}
         render_hash = str(render_manifest["input_hash"])
         raw_extraction_path = output_dir / f"{part_id}_extraction.json"
         raw_preexisted = raw_extraction_path.is_file()
@@ -898,9 +1018,14 @@ def run_part(
         canonical_record = (
             source_record.get("canonical", {}) if isinstance(source_record, Mapping) else {}
         )
+        canonical_record_is_trusted = bool(
+            isinstance(canonical_record, Mapping)
+            and canonical_record.get("artifact") == raw_extraction_path.name
+            and canonical_record.get("provenance_status") != "legacy_artifact_assumed_current"
+        )
         canonical_input_hash = (
-            canonical_record.get("input_hash") if isinstance(canonical_record, Mapping) else None
-        ) or (source_record.get("input_hash") if isinstance(source_record, Mapping) else None)
+            canonical_record.get("input_hash") if canonical_record_is_trusted else None
+        )
         if reuse_existing and raw_preexisted and canonical_input_hash not in {None, render_hash}:
             raise PipelineRunError(
                 "reuse_extraction cannot consume the canonical S1 artifact because its input hash "
@@ -914,6 +1039,10 @@ def run_part(
             settings=config,
             run_id=state.run_id,
             input_hash=render_hash,
+            allow_unbound_reuse=_option_bool(
+                options.get("allow_unbound_extraction_reuse", False),
+                "allow_unbound_extraction_reuse",
+            ),
         )
         extraction = DrawingExtraction.model_validate(selection.extraction).model_dump(mode="json")
         active_s1_path = selection.artifact_path
@@ -922,28 +1051,43 @@ def run_part(
         # Preserve legacy top-level input_hash while recording complete
         # canonical/version/active provenance for newer readers.
         source_document = dict(source_record) if isinstance(source_record, Mapping) else {}
-        if canonical_input_hash is None:
-            canonical_input_hash = render_hash
-        source_document["input_hash"] = canonical_input_hash
-        existing_canonical = source_document.get("canonical", {})
-        canonical = dict(existing_canonical) if isinstance(existing_canonical, Mapping) else {}
-        canonical.update(
-            {
-                "artifact": raw_extraction_path.name,
-                "input_hash": canonical_input_hash,
-            }
-        )
+        binding_raw = selection.provenance.get("canonical_binding")
+        canonical_binding = dict(binding_raw) if isinstance(binding_raw, Mapping) else {}
         if not raw_preexisted:
+            canonical_input_hash = render_hash
+        elif selection.artifact_path == raw_extraction_path and canonical_binding:
+            canonical_input_hash = str(canonical_binding.get("input_hash") or "") or None
+
+        if canonical_input_hash is not None:
+            source_document["input_hash"] = canonical_input_hash
+            canonical = dict(canonical_record) if canonical_record_is_trusted else {}
             canonical.update(
                 {
-                    "created_run_id": state.run_id,
-                    "source": selection.source,
-                    **selection.provenance,
+                    "artifact": raw_extraction_path.name,
+                    "input_hash": canonical_input_hash,
                 }
             )
-        elif not existing_canonical:
-            canonical["provenance_status"] = "legacy_artifact_assumed_current"
-        source_document["canonical"] = canonical
+            if not raw_preexisted:
+                canonical.update(
+                    {
+                        "created_run_id": state.run_id,
+                        "source": selection.source,
+                        **selection.provenance,
+                    }
+                )
+            elif canonical_binding:
+                canonical.update(
+                    {
+                        "binding_source": canonical_binding.get("binding_source"),
+                        "cache_key": canonical_binding.get("cache_key"),
+                        "artifact_sha256": canonical_binding.get("artifact_sha256"),
+                    }
+                )
+                canonical.pop("provenance_status", None)
+            source_document["canonical"] = canonical
+        else:
+            source_document.pop("input_hash", None)
+            source_document.pop("canonical", None)
         versions_raw = source_document.get("versions", {})
         versions = dict(versions_raw) if isinstance(versions_raw, Mapping) else {}
         if selection.cache_key:
@@ -993,7 +1137,7 @@ def run_part(
         )
         state.event(
             "S2",
-            "flagged" if ocr.get("status") == "skipped" else "running",
+            "flagged" if ocr.get("status") != "pass" else "running",
             f"OCR found {len(ocr.get('tokens', []))} tokens",
             substage="S2a",
             details={"ocr_tokens": len(ocr.get("tokens", []))},
@@ -1017,6 +1161,7 @@ def run_part(
                 crop_frames,
                 source_render=render_paths[0],
                 full_sheet_render=review_renders[0],
+                render_lookup={path.stem: path for path in review_renders},
             )
             atomic_write_json(output_dir / "review_findings.json", canonical_findings)
             state.event(
@@ -1084,6 +1229,7 @@ def run_part(
             crop_frames,
             source_render=render_paths[0],
             full_sheet_render=review_renders[0],
+            render_lookup={path.stem: path for path in review_renders},
         )
         arbitration_log["residual_findings"] = residual
         atomic_write_json(output_dir / "arbitration_log.json", arbitration_log)
@@ -1107,9 +1253,7 @@ def run_part(
         source_document["active"] = final_extraction_provenance
         atomic_write_json(source_path, source_document)
         s2_flagged = bool(
-            residual
-            or review.get("status") in {"skipped", "failed"}
-            or ocr.get("status") == "skipped"
+            residual or review.get("status") in {"skipped", "failed"} or ocr.get("status") != "pass"
         )
         state.event(
             "S2",
@@ -1166,7 +1310,7 @@ def run_part(
             macro_result = generate_macro_package(
                 part_dir, build_plan, settings=config, run_id=state.run_id
             )
-            macro_flag = macro_result.get("codex_review", {}).get("status") == "skipped"
+            macro_flag = macro_result.get("codex_review", {}).get("status") != "pass"
             state.event(
                 "S4",
                 "flagged" if macro_flag else "pass",
@@ -1355,12 +1499,21 @@ def run_part(
             )
             verification_data = verification.as_dict()
             if not provisional and cad_context is not None:
-                mark_cad_artifact_verification(
+                promotion = mark_cad_artifact_verification(
                     output_dir,
                     context=cad_context,
                     status=str(verification_data.get("status") or "unknown"),
                     verification_report=verification.report_path,
                 )
+                if promotion is None:
+                    verification_data = {
+                        **verification_data,
+                        "status": "failed",
+                        "errors": [
+                            *list(verification_data.get("errors") or []),
+                            "Verified CAD geometry could not be bound to the active run provenance",
+                        ],
+                    }
         else:
             verification_data = {
                 "status": "unavailable",

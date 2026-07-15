@@ -65,12 +65,14 @@ class FakeExtension:
 
 
 class FakeModel:
-    def __init__(self) -> None:
+    def __init__(self, title: str = "Part1") -> None:
+        self.title = title
         self.SketchManager = FakeSketchManager()
         self.FeatureManager = FakeFeatureManager()
         self.Extension = FakeExtension(self)
         self.clear_selection_calls = 0
         self.rebuilt = False
+        self.rebuild_result = True
 
     def ClearSelection2(self, _all: bool) -> None:
         self.clear_selection_calls += 1
@@ -81,10 +83,13 @@ class FakeModel:
 
     def EditRebuild3(self) -> bool:
         self.rebuilt = True
-        return True
+        return self.rebuild_result
 
     def GetTitle(self) -> str:
-        return "Part1"
+        return self.title
+
+    def GetType(self) -> int:
+        return 1
 
     def GetPartBox(self, _include_hidden: bool) -> list[float]:
         return [0.0, 0.0, 0.0, 0.1016, 0.0762, 0.0127]
@@ -101,6 +106,7 @@ class FakeApp:
         self.UserControl = True
         self.CommandInProgress = False
         self.model = FakeModel()
+        self.ActiveDoc: FakeModel | None = None
         self.new_document_calls: list[tuple[Any, ...]] = []
         self.closed_documents: list[str] = []
         self.exited = False
@@ -113,10 +119,19 @@ class FakeApp:
 
     def NewDocument(self, *args: Any) -> FakeModel:
         self.new_document_calls.append(args)
+        self.ActiveDoc = self.model
         return self.model
+
+    def GetDocumentCount(self) -> int:
+        return 1 if self.ActiveDoc is not None else 0
+
+    def IsSame(self, first: object, second: object) -> int:
+        return 1 if first is second else 0
 
     def CloseDoc(self, title: str) -> None:
         self.closed_documents.append(title)
+        if self.ActiveDoc is not None and self.ActiveDoc.GetTitle() == title:
+            self.ActiveDoc = None
 
     def ExitApp(self) -> None:
         self.exited = True
@@ -244,6 +259,29 @@ def test_direct_builder_uses_verified_signatures_and_cleans_owned_app(tmp_path: 
     assert blind_args[24] == 0.5 * 0.0254
 
 
+def test_direct_builder_rejects_model_with_rebuild_errors(tmp_path: Path) -> None:
+    app = FakeApp()
+    app.model.rebuild_result = False
+    plan = _full_plan()
+    plan["build_order"] = plan["build_order"][:1]
+
+    result = run_direct_solidworks_build(
+        plan,
+        tmp_path,
+        platform_name="Windows",
+        com_factory=lambda _progid: app,
+        process_snapshot=lambda: set(),
+    )
+
+    assert result.status == "failed"
+    assert any("rebuild errors" in error.lower() for error in result.errors)
+    assert result.sldprt_path is None and result.stl_path is None
+    assert not list(tmp_path.glob("*.SLDPRT"))
+    assert not list(tmp_path.glob("*.STL"))
+    assert app.closed_documents == ["Part1"]
+    assert app.exited is True
+
+
 def test_injected_application_is_never_exited_but_created_doc_is_closed(tmp_path: Path) -> None:
     app = FakeApp()
     plan = _full_plan()
@@ -305,6 +343,53 @@ def test_attached_existing_session_is_refused_without_modification(tmp_path: Pat
     assert app.new_document_calls == []
     assert app.closed_documents == []
     assert app.exited is False
+
+
+def test_owned_direct_session_with_recovered_doc_is_left_untouched(tmp_path: Path) -> None:
+    app = FakeApp()
+    app.ActiveDoc = FakeModel("RecoveredPart")
+
+    result = run_direct_solidworks_build(
+        _full_plan(),
+        tmp_path,
+        platform_name="Windows",
+        com_factory=lambda _progid: app,
+        process_snapshot=lambda: set(),
+    )
+
+    assert result.status == "existing_session_refused"
+    assert result.automated is False
+    assert app.new_document_calls == []
+    assert app.closed_documents == []
+    assert app.exited is False
+    assert app.ActiveDoc.GetTitle() == "RecoveredPart"
+
+
+def test_direct_builder_refuses_when_created_part_is_not_active(tmp_path: Path) -> None:
+    app = FakeApp()
+
+    def mismatched_new_document(*args: Any) -> FakeModel:
+        app.new_document_calls.append(args)
+        app.ActiveDoc = FakeModel("Part2")
+        return app.model
+
+    app.NewDocument = mismatched_new_document  # type: ignore[method-assign]
+
+    result = run_direct_solidworks_build(
+        _full_plan(),
+        tmp_path,
+        platform_name="Windows",
+        com_factory=lambda _progid: app,
+        process_snapshot=lambda: set(),
+    )
+
+    assert result.status == "failed"
+    assert result.automated is False
+    assert "active direct-build target" in result.errors[0]
+    assert app.model.FeatureManager.extrusions == []
+    assert app.closed_documents == ["Part1"]
+    assert app.exited is False
+    assert app.ActiveDoc.GetTitle() == "Part2"
 
 
 def test_non_windows_returns_explicit_unavailable_state(tmp_path: Path) -> None:

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -26,12 +27,50 @@ TERMINAL_RUN_STATUSES = {"completed", "completed_with_flags", "failed", "cancell
 
 
 class RunConflictError(RuntimeError):
-    """Raised when one or more requested parts already belong to an active run."""
+    """Raised when one or more requested parts are reserved by other work."""
 
-    def __init__(self, conflicts: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        conflicts: Mapping[str, str],
+        mutation_conflicts: Mapping[str, str] | None = None,
+    ) -> None:
         self.conflicts = dict(conflicts)
-        parts = ", ".join(sorted(self.conflicts))
-        super().__init__(f"Part(s) already running: {parts}")
+        self.mutation_conflicts = dict(mutation_conflicts or {})
+        if self.mutation_conflicts and not self.conflicts:
+            busy = ", ".join(
+                f"{part_id} ({operation})"
+                for part_id, operation in sorted(self.mutation_conflicts.items())
+            )
+            message = f"Part(s) currently being modified: {busy}"
+        elif self.mutation_conflicts:
+            parts = ", ".join(sorted({*self.conflicts, *self.mutation_conflicts}))
+            message = f"Part(s) already reserved: {parts}"
+        else:
+            parts = ", ".join(sorted(self.conflicts))
+            message = f"Part(s) already running: {parts}"
+        super().__init__(message)
+
+
+class PartMutationConflictError(RuntimeError):
+    """Raised when a workspace mutation cannot acquire its part reservation."""
+
+    def __init__(
+        self,
+        part_id: str,
+        *,
+        active_run_id: str | None = None,
+        active_mutation: str | None = None,
+    ) -> None:
+        self.part_id = part_id
+        self.active_run_id = active_run_id
+        self.active_mutation = active_mutation
+        if active_run_id is not None:
+            message = f"Part {part_id!r} is locked by an active pipeline run"
+        else:
+            message = f"Part {part_id!r} is locked by another workspace mutation" + (
+                f" ({active_mutation})" if active_mutation else ""
+            )
+        super().__init__(message)
 
 
 class StageStatus(StrEnum):
@@ -111,6 +150,7 @@ class RunRegistry:
         self._runs: dict[str, RunRecord] = {}
         self._part_stages: dict[str, dict[str, StageState]] = {}
         self._active_parts: dict[str, str] = {}
+        self._mutating_parts: dict[str, tuple[str, str]] = {}
         self._max_runs = max_runs
         self._max_events = max_events_per_run
 
@@ -139,8 +179,13 @@ class RunRegistry:
                 for part_id in ids
                 if part_id in self._active_parts
             }
-            if conflicts:
-                raise RunConflictError(conflicts)
+            mutation_conflicts = {
+                part_id: self._mutating_parts[part_id][1]
+                for part_id in ids
+                if part_id in self._mutating_parts
+            }
+            if conflicts or mutation_conflicts:
+                raise RunConflictError(conflicts, mutation_conflicts)
             run_id = uuid4().hex
             stages = {part_id: self._new_stages() for part_id in ids}
             run = RunRecord(run_id, ids, dict(options or {}), stages=stages)
@@ -374,6 +419,36 @@ class RunRegistry:
         with self._lock:
             return self._active_parts.get(part_id)
 
+    @contextmanager
+    def mutation_lease(self, part_id: str, operation: str) -> Iterator[None]:
+        """Reserve one part for an exclusive workspace mutation.
+
+        Acquisition shares the same lock and reservation maps as ``create``, so
+        exactly one of a pipeline run or a mutation can win without a TOCTOU
+        window.  The registry lock itself is held only while changing ownership;
+        the opaque token keeps release safe across long async route operations.
+        """
+
+        token = uuid4().hex
+        operation = str(operation).strip() or "workspace mutation"
+        with self._lock:
+            active_run_id = self._active_parts.get(part_id)
+            active_mutation = self._mutating_parts.get(part_id)
+            if active_run_id is not None or active_mutation is not None:
+                raise PartMutationConflictError(
+                    part_id,
+                    active_run_id=active_run_id,
+                    active_mutation=active_mutation[1] if active_mutation else None,
+                )
+            self._mutating_parts[part_id] = (token, operation)
+        try:
+            yield
+        finally:
+            with self._lock:
+                current = self._mutating_parts.get(part_id)
+                if current is not None and current[0] == token:
+                    self._mutating_parts.pop(part_id, None)
+
     def rename_part(self, old_id: str, new_id: str) -> None:
         with self._lock:
             if old_id in self._part_stages:
@@ -399,6 +474,7 @@ __all__ = [
     "STAGES",
     "STAGE_LABELS",
     "StageStatus",
+    "PartMutationConflictError",
     "RunConflictError",
     "RunRegistry",
     "registry",

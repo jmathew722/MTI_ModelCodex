@@ -124,6 +124,30 @@ def test_trimesh_verifies_envelope_hole_and_constraint(tmp_path: Path) -> None:
     assert payload["mesh_measurements"]["extents"] == [2.0, 2.0, 0.5]
 
 
+def test_excluded_hole_is_not_required_geometry_in_s7(tmp_path: Path) -> None:
+    plan = _plan()
+    plan["build_order"][1]["disposition"] = "EXCLUDED_INCOMPLETE"
+    plan["build_order"][1]["needs_human_input"] = True
+    stl = tmp_path / "verified_plate.STL"
+    stl.write_bytes(b"mesh supplied by fake loader")
+    mesh = _Mesh(0.5)
+    mesh.section = lambda **_kwargs: SimpleNamespace(discrete=[])
+
+    result = verify_model(
+        plan,
+        stl,
+        tmp_path,
+        trimesh_module=SimpleNamespace(load=lambda *_args, **_kwargs: mesh),
+    )
+
+    payload = json.loads(result.report_path.read_text(encoding="utf-8"))
+    excluded = next(item for item in payload["checks"] if item.get("feature_id") == "H1")
+    assert result.verdict_counts["MISSING"] == 0
+    assert excluded["kind"] == "excluded"
+    assert excluded["status"] == "SKIPPED"
+    assert excluded["verdict"] == "OK"
+
+
 def test_wrong_hole_size_fails_and_flows_into_read_first_review(tmp_path: Path) -> None:
     stl = tmp_path / "verified_plate.STL"
     stl.write_bytes(b"mesh supplied by fake loader")

@@ -10,6 +10,7 @@ from typing import Any
 
 from pipeline.io_utils import atomic_write_json, read_json
 from pipeline.prevalidate import feature_positions
+from pipeline.step_policy import is_buildable_step
 
 LITERAL_RE = re.compile(
     r"^\s*'\s*D2P_LITERAL\s+(?P<fid>\S+)\s+(?P<field>\S+)\s+(?P<value>[-+0-9.eE]+)\s*$"
@@ -540,11 +541,17 @@ def echo_check(
     if isinstance(build_plan, Path):
         build_plan = read_json(build_plan, {})
     plan = _plain(build_plan) if build_plan is not None else None
-    plan_steps = (
-        {str(item.get("feature_id") or item.get("id")): item for item in _plan_steps(plan)}
-        if isinstance(plan, dict)
-        else {}
-    )
+    raw_plan_steps = _plan_steps(plan) if isinstance(plan, dict) else []
+    plan_steps = {
+        str(item.get("feature_id") or item.get("id")): item
+        for item in raw_plan_steps
+        if is_buildable_step(item)
+    }
+    excluded_plan_ids = {
+        str(item.get("feature_id") or item.get("id"))
+        for item in raw_plan_steps
+        if not is_buildable_step(item)
+    }
     issues: list[dict[str, Any]] = []
     expected_global: set[tuple[str, str, str]] = set()
     observed_global: list[tuple[str, str, str, str]] = []
@@ -741,6 +748,20 @@ def echo_check(
                     "feature_id": source_id,
                 }
             )
+    recorded_excluded_ids = {
+        str(item.get("source_feature_id") or item.get("feature_id") or "")
+        for item in manifest.get("excluded_steps", [])
+        if isinstance(item, dict) and item.get("status") == "SKIPPED"
+    }
+    if recorded_excluded_ids != excluded_plan_ids:
+        issues.append(
+            {
+                "severity": "error",
+                "code": "excluded_step_manifest_mismatch",
+                "expected": sorted(excluded_plan_ids),
+                "observed": sorted(recorded_excluded_ids),
+            }
+        )
     recorded_support = {
         str(item.get("name") or "")
         for item in manifest.get("files", [])

@@ -100,6 +100,7 @@ def _trusted_cad_patterns() -> tuple[re.Pattern[str], ...]:
                 patterns.append(_template_line_pattern(stripped))
     # These direct API calls live only in the deterministic helper module.
     for line in (
+        "ok = swFeature.Select2(False, 0)",
         'ok = swModel.Extension.SelectByID2("Front Plane", "PLANE", 0#, 0#, 0#, False, 0, Nothing, 0)',
         "Set D2P_ExtrudeBoss = swModel.FeatureManager.FeatureExtrusion3(True, False, False, 0, 0, depthM, 0#, False, False, False, False, 0#, 0#, False, False, False, False, True, True, True, 0, 0#, False) ' D2P_VERIFIED_API",
         "Set D2P_CutThroughAll = swModel.FeatureManager.FeatureCut4(True, False, True, 1, 0, 0.01, 0.01, False, False, False, False, 0#, 0#, False, False, False, False, False, True, True, True, True, False, 0, 0#, False, False) ' D2P_VERIFIED_API",
@@ -111,7 +112,9 @@ def _trusted_cad_patterns() -> tuple[re.Pattern[str], ...]:
 
 
 TRUSTED_CAD_PATTERNS = _trusted_cad_patterns()
-CAD_CALL_RE = re.compile(r"(?i)\b(?:SketchManager|FeatureManager)\.[A-Za-z_]\w*|\.SelectByID2\s*\(")
+CAD_CALL_RE = re.compile(
+    r"(?i)\b(?:SketchManager|FeatureManager)\.[A-Za-z_]\w*|\.(?:SelectByID2|Select2)\s*\("
+)
 GEOMETRY_APIS = (
     "CreateLine",
     "CreateCircleByRadius",

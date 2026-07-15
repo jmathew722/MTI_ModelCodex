@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 import platform
 import re
@@ -23,6 +24,7 @@ from typing import Any
 
 RASTER_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg"})
 EDRAWINGS_EXTENSIONS = frozenset({".edrw", ".eprt", ".easm"})
+RENDER_PIPELINE_VERSION = "draw2part-render-v1.2"
 
 _ROLE_PREFIX = {
     "full": "00",
@@ -66,7 +68,8 @@ class RenderSettings:
     max_image_long_edge: int = 2576
     pdf_dpi_steps: tuple[int, ...] = (300, 600, 900)
     target_median_line_width_px: float = 2.5
-    cap_pdf_long_edge: bool = False
+    cap_pdf_long_edge: bool = True
+    max_pdf_pages: int = 25
     oda_converter: Path | None = None
     oda_output_version: str = "ACAD2018"
     converter_timeout_seconds: float = 180.0
@@ -88,6 +91,7 @@ class RenderSettings:
                     "pdf_dpi_steps",
                     "target_median_line_width_px",
                     "cap_pdf_long_edge",
+                    "max_pdf_pages",
                     "oda_converter",
                     "oda_output_version",
                     "converter_timeout_seconds",
@@ -427,12 +431,56 @@ def _pdf_bezier_metadata(page: Any, page_index: int) -> dict[str, Any]:
                         "end": [float(item[2].x), float(item[2].y)],
                     }
                 )
+    native_words: list[dict[str, Any]] = []
+    native_word_count = 0
+    try:
+        raw_words = page.get_text("words", sort=True)
+    except Exception:
+        raw_words = []
+    page_width = max(float(page.rect.width), 1e-12)
+    page_height = max(float(page.rect.height), 1e-12)
+    page_x0 = float(page.rect.x0)
+    page_y0 = float(page.rect.y0)
+    for raw in raw_words:
+        if not isinstance(raw, (list, tuple)) or len(raw) < 5:
+            continue
+        text = str(raw[4] or "").replace("\x00", "").strip()
+        if not text:
+            continue
+        try:
+            x0, y0, x1, y1 = (float(raw[index]) for index in range(4))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not all(math.isfinite(value) for value in (x0, y0, x1, y1)):
+            continue
+        native_word_count += 1
+        if len(native_words) >= 10_000:
+            continue
+        native_words.append(
+            {
+                "text": text[:512],
+                "bbox_points": [x0, y0, x1, y1],
+                "bbox_normalized": [
+                    round((x0 - page_x0) / page_width, 8),
+                    round((y0 - page_y0) / page_height, 8),
+                    round((x1 - page_x0) / page_width, 8),
+                    round((y1 - page_y0) / page_height, 8),
+                ],
+                "block": int(raw[5]) if len(raw) > 5 else None,
+                "line": int(raw[6]) if len(raw) > 6 else None,
+                "word": int(raw[7]) if len(raw) > 7 else None,
+                "source": "pdf_native_text",
+            }
+        )
     return {
         "page_index": page_index,
         "width_points": float(page.rect.width),
         "height_points": float(page.rect.height),
         "bezier_circles": circles,
         "lines": line_segments,
+        "native_text_word_count": native_word_count,
+        "native_text_words": native_words,
+        "native_text_words_truncated": max(0, native_word_count - len(native_words)),
     }
 
 
@@ -459,12 +507,18 @@ def render_pdf(
     try:
         if document.page_count < 1:
             raise RenderError(f"PDF contains no pages: {source.name}")
+        if document.page_count > config.max_pdf_pages:
+            raise RenderError(
+                f"PDF has {document.page_count} pages; the configured safety limit is "
+                f"{config.max_pdf_pages}"
+            )
         for page_index in range(document.page_count):
             page = document.load_page(page_index)
             metadata_pages.append(_pdf_bezier_metadata(page, page_index))
-            selected_dpi = int(config.pdf_dpi_steps[-1])
+            selected_dpi = float(config.pdf_dpi_steps[-1])
             median_width: float | None = None
             pixmap = None
+            effective_dpi_steps: list[float] = []
             for dpi in config.pdf_dpi_steps:
                 effective_dpi = float(dpi)
                 if config.cap_pdf_long_edge:
@@ -473,10 +527,16 @@ def render_pdf(
                         effective_dpi,
                         config.max_image_long_edge * 72.0 / max(longest_points, 1.0),
                     )
+                if any(
+                    math.isclose(effective_dpi, item, abs_tol=0.01) for item in effective_dpi_steps
+                ):
+                    continue
+                effective_dpi_steps.append(effective_dpi)
+            for effective_dpi in effective_dpi_steps:
                 vector_widths = _pdf_vector_widths(page, effective_dpi)
                 if vector_widths:
                     median_width = statistics.median(vector_widths)
-                    selected_dpi = int(round(effective_dpi))
+                    selected_dpi = effective_dpi
                     if median_width >= config.target_median_line_width_px:
                         break
                     continue
@@ -486,7 +546,7 @@ def render_pdf(
                 run_widths = _pixmap_dark_run_widths(candidate)
                 median_width = statistics.median(run_widths) if run_widths else None
                 pixmap = candidate
-                selected_dpi = int(round(effective_dpi))
+                selected_dpi = effective_dpi
                 if median_width is not None and median_width >= config.target_median_line_width_px:
                     break
 
@@ -991,6 +1051,7 @@ __all__ = [
     "ConversionError",
     "EDRAWINGS_EXTENSIONS",
     "RASTER_EXTENSIONS",
+    "RENDER_PIPELINE_VERSION",
     "RenderArtifact",
     "RenderDependencyError",
     "RenderError",

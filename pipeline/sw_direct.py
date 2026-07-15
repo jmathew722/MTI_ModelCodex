@@ -45,6 +45,7 @@ from typing import Any
 
 from .coordinates import INCH_TO_METERS
 from .prevalidate import extract_base_geometry, feature_positions
+from .step_policy import is_buildable_step
 
 # SOLIDWORKS enum values used at the late-bound COM boundary.  Keeping the
 # values here avoids a runtime dependency on version-specific interop DLLs.
@@ -401,8 +402,10 @@ def _wait_until_ready(sw_app: Any, timeout_seconds: float) -> None:
         try:
             if bool(sw_app.StartupProcessCompleted):
                 return
-        except Exception:
-            return
+        except Exception as exc:
+            raise DirectSolidWorksError(
+                f"Could not verify that SOLIDWORKS completed startup: {exc}"
+            ) from exc
         time.sleep(0.2)
     raise DirectSolidWorksError("SOLIDWORKS did not finish startup before the configured timeout")
 
@@ -711,11 +714,7 @@ def _rectangle(step: Mapping[str, Any]) -> tuple[float, float, float, float]:
 
 
 def _is_excluded(step: Mapping[str, Any]) -> bool:
-    disposition = str(step.get("disposition") or "").upper()
-    return bool(
-        step.get("needs_human_input")
-        or disposition in {"EXCLUDED_INCOMPLETE", "PHANTOM_RECLASSIFIED"}
-    )
+    return not is_buildable_step(step)
 
 
 def _create_document(sw_app: Any, settings: DirectSolidWorksSettings) -> Any:
@@ -731,7 +730,20 @@ def _create_document(sw_app: Any, settings: DirectSolidWorksSettings) -> Any:
         # NewPart uses the user's configured default part template and is the
         # safest fallback when GetDocumentTemplate returns an empty string.
         model = sw_app.NewPart()
-    return _require_created(model, "new part document")
+    model = _require_created(model, "new part document")
+    try:
+        accessor = model.GetType
+        value = accessor() if callable(accessor) else accessor
+        if isinstance(value, tuple):
+            value = value[0] if value else None
+        document_type = int(value)
+    except Exception as exc:
+        raise DirectSolidWorksError(f"Could not verify the new document type: {exc}") from exc
+    if document_type != SW_DOC_PART:
+        raise DirectSolidWorksError(
+            f"SOLIDWORKS created document type {document_type}; a part document was required"
+        )
+    return model
 
 
 def _save_as(model: Any, path: Path) -> bool:
@@ -782,6 +794,31 @@ def _document_title(model: Any) -> str | None:
         return str(model.GetTitle())
     except Exception:
         return None
+
+
+def _document_count(sw_app: Any) -> int:
+    try:
+        accessor = sw_app.GetDocumentCount
+        value = accessor() if callable(accessor) else accessor
+        if isinstance(value, tuple):
+            value = value[0] if value else None
+        count = int(value)
+    except Exception as exc:
+        raise DirectSolidWorksError(f"Could not inspect open SOLIDWORKS documents: {exc}") from exc
+    if count < 0:
+        raise DirectSolidWorksError("SOLIDWORKS returned a negative open-document count")
+    return count
+
+
+def _require_same_document(sw_app: Any, expected: Any, actual: Any, *, context: str) -> None:
+    try:
+        equality = int(sw_app.IsSame(expected, actual))
+    except Exception as exc:
+        raise DirectSolidWorksError(f"Could not verify {context}: {exc}") from exc
+    if equality != 1:
+        raise DirectSolidWorksError(
+            f"SOLIDWORKS could not prove {context} (swObjectEquality={equality})"
+        )
 
 
 def _write_report(result: DirectSolidWorksResult) -> None:
@@ -928,6 +965,19 @@ def run_direct_solidworks_build(
             process_id = _process_id(app)
 
         _wait_until_ready(app, config.startup_timeout_seconds)
+        if owns_app:
+            existing_count = _document_count(app)
+            if existing_count:
+                warnings.append(
+                    "The newly started SOLIDWORKS process already contains "
+                    f"{existing_count} document(s); direct execution was refused before mutation."
+                )
+                return finish(
+                    "existing_session_refused",
+                    process_id=process_id,
+                    owned=owns_app,
+                    warnings=warnings,
+                )
         try:
             app.Visible = bool(config.visible)
         except Exception:
@@ -944,6 +994,15 @@ def run_direct_solidworks_build(
 
         model = _create_document(app, config)
         model_title = _document_title(model)
+        active_model = getattr(app, "ActiveDoc", None)
+        if active_model is None:
+            raise DirectSolidWorksError("The new SOLIDWORKS part document is not active")
+        _require_same_document(
+            app,
+            model,
+            active_model,
+            context="that the created part is the active direct-build target",
+        )
         automated = True
 
         # The base always uses the canonical lower-left origin and +Z
@@ -1207,10 +1266,23 @@ def run_direct_solidworks_build(
                 warnings=warnings,
             )
 
+        active_model = getattr(app, "ActiveDoc", None)
+        if active_model is None:
+            raise DirectSolidWorksError("SOLIDWORKS has no active part after feature creation")
+        _require_same_document(
+            app,
+            model,
+            active_model,
+            context="that the direct build left the created part active",
+        )
         try:
-            model.EditRebuild3()
+            rebuild_result = model.EditRebuild3()
+            if isinstance(rebuild_result, tuple):
+                rebuild_result = rebuild_result[0] if rebuild_result else False
+            if not bool(rebuild_result):
+                errors.append("SOLIDWORKS reported rebuild errors after feature creation")
         except Exception as exc:
-            warnings.append(f"EditRebuild3 returned an exception: {exc}")
+            errors.append(f"Could not confirm a clean SOLIDWORKS rebuild: {exc}")
         measurements = _measurements(model)
         if measurements.get("solid_body_count") not in (None, 1):
             errors.append(
@@ -1286,12 +1358,12 @@ def run_direct_solidworks_build(
                     app.CloseDoc(title)
             except Exception:
                 pass
-        # ExitApp is called only after ownership was proved against the
-        # pre-call PID snapshot.  In particular, injected and attached apps
-        # are never shut down.
+        # Never let ExitApp close an auto-recovered or add-in-created document.
+        # Injected and attached apps are never shut down.
         if owns_app and app is not None:
             try:
-                app.ExitApp()
+                if _document_count(app) == 0:
+                    app.ExitApp()
             except Exception:
                 pass
         model = None

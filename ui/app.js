@@ -504,18 +504,21 @@ $("#splitDivider").addEventListener("keydown", (event) => {
 
 /* Three.js STL viewer, loaded only when a model exists. */
 let modelViewer = null;
+let modelViewerPromise = null;
+let modelLoadSerial = 0;
 class ModelViewer {
   constructor(THREE, STLLoader, OrbitControls) {
     this.THREE = THREE;
     this.canvas = $("#modelCanvas");
     this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
     this.renderer.setClearColor(0x15181e, 1);
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(34, 1, 0.001, 100000);
     this.controls = new OrbitControls(this.camera, this.canvas);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
+    this.controls.addEventListener("change", () => this.invalidate());
     this.loader = new STLLoader();
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x293244, 2.2));
     const key = new THREE.DirectionalLight(0xffffff, 2.8);
@@ -525,11 +528,22 @@ class ModelViewer {
     fill.position.set(-5, 3, 2);
     this.scene.add(fill);
     this.group = null;
+    this.edges = null;
     this.size = 1;
-    this.canvas.addEventListener("pointerenter", () => { if (this.edges) this.edges.visible = true; });
-    this.canvas.addEventListener("pointerleave", () => { if (this.edges) this.edges.visible = false; });
-    this.animate = this.animate.bind(this);
-    requestAnimationFrame(this.animate);
+    this.frameHandle = 0;
+    this.loadSerial = 0;
+    this.abortController = null;
+    this.renderFrame = this.renderFrame.bind(this);
+    this.canvas.addEventListener("pointerenter", () => {
+      if (this.edges) { this.edges.visible = true; this.invalidate(); }
+    });
+    this.canvas.addEventListener("pointerleave", () => {
+      if (this.edges) { this.edges.visible = false; this.invalidate(); }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) this.invalidate();
+    });
+    this.invalidate();
   }
   disposeModel() {
     if (!this.group) return;
@@ -540,13 +554,35 @@ class ModelViewer {
       else object.material?.dispose?.();
     });
     this.group = null;
+    this.edges = null;
+    this.invalidate();
+  }
+  cancelLoad() {
+    this.loadSerial += 1;
+    this.abortController?.abort();
+    this.abortController = null;
   }
   async load(url) {
     const THREE = this.THREE;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`STL request failed (${response.status})`);
-    const geometry = this.loader.parse(await response.arrayBuffer());
-    geometry.computeVertexNormals();
+    this.cancelLoad();
+    this.disposeModel();
+    const serial = this.loadSerial;
+    const controller = new AbortController();
+    this.abortController = controller;
+    let buffer;
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) throw new Error(`STL request failed (${response.status})`);
+      buffer = await response.arrayBuffer();
+    } catch (error) {
+      if (error.name === "AbortError") return false;
+      throw error;
+    } finally {
+      if (this.abortController === controller) this.abortController = null;
+    }
+    if (serial !== this.loadSerial) return false;
+    const geometry = this.loader.parse(buffer);
+    if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
     geometry.computeBoundingBox();
     const sourceBox = geometry.boundingBox;
     const center = sourceBox.getCenter(new THREE.Vector3());
@@ -558,13 +594,18 @@ class ModelViewer {
     const dimensions = box.getSize(new THREE.Vector3());
     this.size = Math.max(dimensions.x, dimensions.y, dimensions.z, 0.001);
     this.disposeModel();
+    if (serial !== this.loadSerial) { geometry.dispose(); return false; }
     this.group = new THREE.Group();
     const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0xb8c4d8, roughness: 0.48, metalness: 0.2 }));
     mesh.castShadow = false;
     mesh.receiveShadow = true;
-    this.edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), new THREE.LineBasicMaterial({ color: 0x0b1a34, transparent: true, opacity: 0.7 }));
-    this.edges.visible = false;
-    this.group.add(mesh, this.edges);
+    this.group.add(mesh);
+    const triangleCount = geometry.getAttribute("position").count / 3;
+    if (triangleCount <= 150000) {
+      this.edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), new THREE.LineBasicMaterial({ color: 0x0b1a34, transparent: true, opacity: 0.7 }));
+      this.edges.visible = false;
+      this.group.add(this.edges);
+    }
     const gridSize = this.size * 2.4;
     const grid = new THREE.GridHelper(gridSize, 20, 0x3f5c91, 0x2a303b);
     grid.rotation.x = Math.PI / 2;
@@ -575,6 +616,7 @@ class ModelViewer {
     this.group.add(axes);
     this.scene.add(this.group);
     this.frame();
+    return true;
   }
   frame() {
     const distance = this.size / (2 * Math.tan((this.camera.fov * Math.PI) / 360));
@@ -587,6 +629,7 @@ class ModelViewer {
     this.controls.maxDistance = this.size * 20;
     this.controls.update();
     this.camera.updateProjectionMatrix();
+    this.invalidate();
   }
   resize() {
     const viewport = $("#modelViewport");
@@ -596,31 +639,46 @@ class ModelViewer {
     this.renderer.setSize(width, height, false);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    this.invalidate();
   }
-  animate() {
+  invalidate() {
+    if (this.frameHandle || document.hidden || this.canvas.hidden) return;
+    this.frameHandle = requestAnimationFrame(this.renderFrame);
+  }
+  renderFrame() {
+    this.frameHandle = 0;
+    if (document.hidden || this.canvas.hidden) return;
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
-    requestAnimationFrame(this.animate);
   }
 }
 
 async function ensureModelViewer() {
   if (modelViewer) return modelViewer;
-  try {
-    const [THREE, loaderModule, controlsModule] = await Promise.all([
-      import("three"),
-      import("/vendor/STLLoader.js"),
-      import("/vendor/OrbitControls.js"),
-    ]);
-    modelViewer = new ModelViewer(THREE, loaderModule.STLLoader, controlsModule.OrbitControls);
-    modelViewer.resize();
-    return modelViewer;
-  } catch (error) {
-    throw new Error(`Interactive viewer unavailable. ${error.message}`);
+  if (!modelViewerPromise) {
+    modelViewerPromise = (async () => {
+      try {
+        const [THREE, loaderModule, controlsModule] = await Promise.all([
+          import("three"),
+          import("/vendor/STLLoader.js"),
+          import("/vendor/OrbitControls.js"),
+        ]);
+        modelViewer = new ModelViewer(THREE, loaderModule.STLLoader, controlsModule.OrbitControls);
+        modelViewer.resize();
+        return modelViewer;
+      } catch (error) {
+        throw new Error(`Interactive viewer unavailable. ${error.message}`);
+      } finally {
+        modelViewerPromise = null;
+      }
+    })();
   }
+  return modelViewerPromise;
 }
 
 async function loadModelForPart(part) {
+  const requestSerial = ++modelLoadSerial;
+  const requestedPartId = part?.part_id || part?.id || state.selectedPartId;
   const model = part?.model;
   if (!model?.url) { clearModel(); return; }
   $("#modelEmpty").hidden = true;
@@ -633,7 +691,9 @@ async function loadModelForPart(part) {
   $(".caption-dot").classList.add("ready");
   try {
     const viewer = await ensureModelViewer();
-    await viewer.load(model.url);
+    if (requestSerial !== modelLoadSerial || requestedPartId !== state.selectedPartId) return;
+    const loaded = await viewer.load(model.url);
+    if (!loaded || requestSerial !== modelLoadSerial || requestedPartId !== state.selectedPartId) return;
     $("#frameModel").disabled = false;
   } catch (error) {
     $("#modelCanvas").hidden = true;
@@ -645,6 +705,8 @@ async function loadModelForPart(part) {
 }
 
 function clearModel() {
+  modelLoadSerial += 1;
+  modelViewer?.cancelLoad();
   modelViewer?.disposeModel();
   $("#modelCanvas").hidden = true;
   $("#modelAxis").hidden = true;

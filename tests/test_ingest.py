@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from pipeline.claude_extract import _content
+from pipeline.claude_extract import SYSTEM_PROMPT, _content
+from pipeline.config import Settings
 from pipeline.geometry_evidence import load_geometry_evidence
 from pipeline.ingest import (
     UnsupportedInputError,
@@ -16,7 +17,18 @@ from pipeline.ingest import (
     sanitize_part_id,
     save_upload,
 )
-from pipeline.render import convert_dwg_to_dxf, detect_view_role, normalize_raster, render_edrawings
+from pipeline.orchestrator import _render_stage
+from pipeline.render import (
+    RENDER_PIPELINE_VERSION,
+    RenderError,
+    RenderSettings,
+    convert_dwg_to_dxf,
+    detect_view_role,
+    normalize_raster,
+    render_edrawings,
+    render_pdf,
+)
+from server.routes.upload import _write_render_manifest
 
 
 def test_workspace_is_safe_and_created_immediately(tmp_path: Path) -> None:
@@ -66,6 +78,12 @@ def test_view_role_detection(filename: str, expected: str) -> None:
     assert detect_view_role(filename) == expected
 
 
+def test_extraction_prompt_requires_an_explicit_base_profile_closure_state() -> None:
+    normalized = " ".join(SYSTEM_PROMPT.split())
+    assert "Every base_profile feature must include a profile object" in normalized
+    assert "coordinates may remain empty rather than being invented" in normalized
+
+
 def test_oda_conversion_uses_argument_vector_and_verified_output(tmp_path: Path) -> None:
     source = tmp_path / "source.dwg"
     source.write_bytes(b"verbatim dwg")
@@ -103,6 +121,147 @@ def test_edrawings_non_windows_is_clear_manual_state(tmp_path: Path) -> None:
     assert source.read_bytes() == b"original stays in input"
 
 
+def test_pdf_render_is_capped_for_provider_and_browser_safety(tmp_path: Path) -> None:
+    import fitz
+
+    source = tmp_path / "oversized-sheet.pdf"
+    document = fitz.open()
+    document.new_page(width=1440, height=1080)
+    document.save(source)
+    document.close()
+
+    result = render_pdf(
+        source,
+        tmp_path / "renders",
+        settings=RenderSettings(
+            max_image_long_edge=512,
+            pdf_dpi_steps=(300,),
+            cap_pdf_long_edge=True,
+        ),
+    )
+
+    artifact = result.renders[0]
+    assert max(artifact.width or 0, artifact.height or 0) <= 512
+
+
+def test_pdf_page_limit_fails_before_rendering_unbounded_input(tmp_path: Path) -> None:
+    import fitz
+
+    source = tmp_path / "too-many-pages.pdf"
+    document = fitz.open()
+    document.new_page()
+    document.new_page()
+    document.save(source)
+    document.close()
+
+    with pytest.raises(RenderError, match="configured safety limit is 1"):
+        render_pdf(
+            source,
+            tmp_path / "renders",
+            settings=RenderSettings(max_pdf_pages=1),
+        )
+
+
+def test_pdf_native_text_is_retained_as_positioned_evidence(tmp_path: Path) -> None:
+    import fitz
+
+    source = tmp_path / "vector-text.pdf"
+    document = fitz.open()
+    page = document.new_page(width=612, height=792)
+    page.insert_text((72, 96), "4X DIA .250 THRU")
+    document.save(source)
+    document.close()
+
+    part = tmp_path / "NativeTextPart"
+    result = render_pdf(
+        source,
+        part / "renders",
+        settings=RenderSettings(max_image_long_edge=512, pdf_dpi_steps=(72,)),
+    )
+
+    metadata = json.loads(result.vector_metadata_path.read_text(encoding="utf-8"))
+    words = metadata["pages"][0]["native_text_words"]
+    assert " ".join(word["text"] for word in words) == "4X DIA .250 THRU"
+    assert all(word["source"] == "pdf_native_text" for word in words)
+    assert all(0 <= coordinate <= 1 for word in words for coordinate in word["bbox_normalized"])
+    evidence = load_geometry_evidence(part)
+    prompt = _content([], "", part.name, geometry_evidence=evidence)[-1]["text"]
+    assert "GEOMETRY/TEXT EVIDENCE" in prompt
+    assert "4X" in prompt and ".250" in prompt
+
+
+def test_render_cache_verifies_artifact_hashes_and_selects_current_evidence(
+    tmp_path: Path,
+) -> None:
+    part = tmp_path / "HashBoundRender"
+    input_dir = part / "input"
+    renders_dir = part / "renders"
+    output_dir = part / "output"
+    for directory in (input_dir, renders_dir, output_dir):
+        directory.mkdir(parents=True)
+    source = input_dir / "front.png"
+    Image.new("RGB", (128, 96), "white").save(source)
+    settings = Settings(parts_dir=tmp_path, max_image_long_edge=512)
+
+    first_paths, first_manifest, first_source = _render_stage(
+        part, [source], renders_dir, output_dir, settings
+    )
+    assert first_source == "rendered"
+    assert first_manifest["render_pipeline_version"] == RENDER_PIPELINE_VERSION
+    assert first_manifest["render_sha256"]
+    assert len(load_geometry_evidence(part)["files"]) == 1
+
+    _, _, second_source = _render_stage(part, [source], renders_dir, output_dir, settings)
+    assert second_source == "cache"
+
+    first_paths[0].write_bytes(b"tampered-render")
+    new_paths, new_manifest, third_source = _render_stage(
+        part, [source], renders_dir, output_dir, settings
+    )
+    assert third_source == "rendered"
+    assert new_paths[0] != first_paths[0]
+    assert new_manifest["render_sha256"]
+    evidence = load_geometry_evidence(part)
+    assert [item["file"] for item in evidence["files"]] == [
+        Path(new_manifest["evidence_paths"][0]).name
+    ]
+
+
+def test_upload_manifest_is_seeded_only_for_a_complete_render_set(tmp_path: Path) -> None:
+    root = tmp_path / "UploadCache"
+    input_dir = root / "input"
+    renders_dir = root / "renders"
+    output_dir = root / "output"
+    for directory in (input_dir, renders_dir, output_dir):
+        directory.mkdir(parents=True)
+    sources = [input_dir / "front.png", input_dir / "side.png"]
+    previews = [renders_dir / "01_front.png", renders_dir / "02_side.png"]
+    for path in sources + previews:
+        Image.new("RGB", (32, 24), "white").save(path)
+    workspace = SimpleNamespace(
+        root=root,
+        input_dir=input_dir,
+        renders_dir=renders_dir,
+        output_dir=output_dir,
+    )
+    settings = Settings(parts_dir=tmp_path, max_image_long_edge=512)
+    first_record = {"source_path": str(sources[0]), "path": str(previews[0])}
+
+    _write_render_manifest(workspace, settings, [first_record], [], None)
+    assert not (output_dir / "render_manifest.json").exists()
+
+    records = [
+        first_record,
+        {"source_path": str(sources[1]), "path": str(previews[1])},
+    ]
+    _write_render_manifest(workspace, settings, records, [], None)
+    manifest = json.loads((output_dir / "render_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["render_pipeline_version"] == RENDER_PIPELINE_VERSION
+    assert len(manifest["render_sha256"]) == 2
+    _, _, source_kind = _render_stage(root, sources, renders_dir, output_dir, settings)
+    assert source_kind == "cache"
+
+
 def test_raster_hough_evidence_is_persisted_and_supplied_to_extraction(tmp_path: Path) -> None:
     part = tmp_path / "HoughPart"
     source = part / "input" / "front.png"
@@ -119,5 +278,5 @@ def test_raster_hough_evidence_is_persisted_and_supplied_to_extraction(tmp_path:
     assert metadata["source_render"] == result.renders[0].path.name
     evidence = load_geometry_evidence(part)
     prompt = _content([], "", part.name, geometry_evidence=evidence)[-1]["text"]
-    assert "DETERMINISTIC S0 GEOMETRY EVIDENCE" in prompt
+    assert "DETERMINISTIC S0 GEOMETRY/TEXT EVIDENCE" in prompt
     assert result.vector_metadata_path.name in prompt

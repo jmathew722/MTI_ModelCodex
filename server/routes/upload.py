@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
+import hashlib
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
 
-from server.deps import get_app_settings, get_parts_root, require_part_idle
+from server.deps import (
+    get_app_settings,
+    get_parts_root,
+    part_mutation_lease,
+    run_sync_to_completion,
+)
 from server.sessions import registry
 
 router = APIRouter(prefix="/api", tags=["input"])
@@ -43,31 +49,36 @@ async def _multipart_uploads(request: Request) -> tuple[list[Any], str | None]:
             if getattr(value, "filename", None) and callable(getattr(value, "read", None))
         ]
     if not uploads:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Select at least one drawing")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Select at least one drawing")
     return uploads, part_name
+
+
+def _upload_part_id(uploads: list[Any], part_name: str | None) -> str:
+    from pipeline.ingest import derive_part_id, sanitize_part_id
+
+    first_name = str(getattr(uploads[0], "filename", "drawing"))
+    return sanitize_part_id(part_name or derive_part_id(first_name))
 
 
 async def save_uploaded_files(
     request: Request,
     uploads: list[Any],
     part_name: str | None,
+    *,
+    part_id: str | None = None,
 ) -> tuple[Any, list[Any]]:
     """Save uploads verbatim.  Shared with explicit conversion routes."""
 
     from pipeline.ingest import (
         IngestError,
         create_part_workspace,
-        derive_part_id,
         ingest_async_upload,
-        sanitize_part_id,
     )
 
     settings = get_app_settings(request)
     parts_root = get_parts_root(request)
-    first_name = str(getattr(uploads[0], "filename", "drawing"))
     try:
-        part_id = sanitize_part_id(part_name or derive_part_id(first_name))
-        require_part_idle(part_id)
+        part_id = part_id or _upload_part_id(uploads, part_name)
         workspace = create_part_workspace(part_id, parts_root)
         max_bytes = int(getattr(settings, "max_upload_mb", 100)) * 1024 * 1024
         saved = []
@@ -102,13 +113,18 @@ async def render_saved_files(
         ):
             continue
         try:
-            result = await asyncio.to_thread(
+            result = await run_sync_to_completion(
                 render_input,
                 item.path,
                 workspace.renders_dir,
                 settings=settings,
             )
-            rendered.extend(artifact.as_dict() for artifact in result.renders)
+            for artifact in result.renders:
+                record = artifact.as_dict()
+                record["vector_metadata_path"] = (
+                    str(result.vector_metadata_path) if result.vector_metadata_path else None
+                )
+                rendered.append(record)
             warnings.extend(result.warnings)
             manual_instruction = result.manual_instructions or manual_instruction
         except RenderError as exc:
@@ -130,29 +146,72 @@ def _write_render_manifest(
     """Seed S0's content-addressed manifest so the first run is idempotent."""
 
     from pipeline.io_utils import atomic_write_json, content_hash
+    from pipeline.render import RENDER_PIPELINE_VERSION
 
     inputs = sorted(
         (item for item in workspace.input_dir.iterdir() if item.is_file()),
         key=lambda item: item.name.casefold(),
     )
-    render_paths = sorted(
-        workspace.renders_dir.glob("*.png"), key=lambda item: item.name.casefold()
-    )
-    if not inputs or not render_paths:
+    rendered_sources = {
+        Path(str(item.get("source_path"))).expanduser().resolve()
+        for item in rendered
+        if item.get("source_path")
+    }
+    if not inputs or rendered_sources != {path.resolve() for path in inputs}:
+        return
+    render_paths: list[Path] = []
+    evidence_paths: list[Path] = []
+    for item in rendered:
+        for key, suffix, collection in (
+            ("path", ".png", render_paths),
+            ("vector_metadata_path", ".json", evidence_paths),
+        ):
+            raw = item.get(key)
+            if not raw:
+                continue
+            candidate = Path(str(raw)).expanduser().resolve()
+            try:
+                candidate.relative_to(workspace.renders_dir.resolve())
+            except ValueError:
+                return
+            if candidate.is_file() and candidate.suffix.lower() == suffix:
+                collection.append(candidate)
+    render_paths = sorted(set(render_paths), key=lambda item: item.name.casefold())
+    evidence_paths = sorted(set(evidence_paths), key=lambda item: item.name.casefold())
+    if not render_paths:
         return
     input_hash = content_hash(
         *inputs,
         {
+            "render_pipeline_version": RENDER_PIPELINE_VERSION,
             "max_image_long_edge": int(getattr(settings, "max_image_long_edge", 2576)),
+            "cap_pdf_long_edge": bool(getattr(settings, "cap_pdf_long_edge", True)),
+            "max_pdf_pages": int(getattr(settings, "max_pdf_pages", 25)),
             "oda_converter": str(getattr(settings, "oda_converter", "")),
         },
     )
+    relative_renders = [path.relative_to(workspace.root).as_posix() for path in render_paths]
+    relative_evidence = [path.relative_to(workspace.root).as_posix() for path in evidence_paths]
+
+    def sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
     atomic_write_json(
         workspace.output_dir / "render_manifest.json",
         {
             "input_hash": input_hash,
+            "render_pipeline_version": RENDER_PIPELINE_VERSION,
             "inputs": [str(path.relative_to(workspace.root)) for path in inputs],
-            "render_paths": [str(path.relative_to(workspace.root)) for path in render_paths],
+            "render_paths": relative_renders,
+            "render_sha256": {
+                relative: sha256(path)
+                for relative, path in zip(relative_renders, render_paths, strict=True)
+            },
+            "evidence_paths": relative_evidence,
+            "evidence_sha256": {
+                relative: sha256(path)
+                for relative, path in zip(relative_evidence, evidence_paths, strict=True)
+            },
             "results": rendered,
             "manual_required": [manual_instruction] if manual_instruction else [],
             "warnings": warnings,
@@ -163,46 +222,58 @@ def _write_render_manifest(
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload_drawings(request: Request) -> dict[str, Any]:
     uploads, part_name = await _multipart_uploads(request)
-    workspace, saved = await save_uploaded_files(request, uploads, part_name)
-    settings = get_app_settings(request)
-    rendered, warnings, manual_instruction = await render_saved_files(settings, workspace, saved)
+    from pipeline.ingest import IngestError
+
     try:
-        _write_render_manifest(workspace, settings, rendered, warnings, manual_instruction)
-    except Exception as exc:
-        warnings.append(f"Preview cache manifest could not be written: {exc}")
-    registry.mark_part_stage(
-        workspace.part_id,
-        "S0",
-        "flagged" if warnings or manual_instruction else "pass",
-        manual_instruction or (warnings[0] if warnings else "Drawing ingested and rendered"),
-        warnings=warnings,
-    )
+        part_id = _upload_part_id(uploads, part_name)
+    except IngestError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
-    # Include every available preview, including ones reused by an idempotent
-    # upload.  Paths are never disclosed; clients receive scoped URLs.
-    renders = []
-    for path in sorted(workspace.renders_dir.glob("*.png"), key=lambda value: value.name.lower()):
-        renders.append({"name": path.name, "url": _render_url(workspace.part_id, path.name)})
+    with part_mutation_lease(part_id, "drawing upload"):
+        workspace, saved = await save_uploaded_files(request, uploads, part_name, part_id=part_id)
+        settings = get_app_settings(request)
+        rendered, warnings, manual_instruction = await render_saved_files(
+            settings, workspace, saved
+        )
+        try:
+            _write_render_manifest(workspace, settings, rendered, warnings, manual_instruction)
+        except Exception as exc:
+            warnings.append(f"Preview cache manifest could not be written: {exc}")
+        registry.mark_part_stage(
+            workspace.part_id,
+            "S0",
+            "flagged" if warnings or manual_instruction else "pass",
+            manual_instruction or (warnings[0] if warnings else "Drawing ingested and rendered"),
+            warnings=warnings,
+        )
 
-    return {
-        "part_id": workspace.part_id,
-        "created": True,
-        "files": [
-            {
-                "original_name": item.original_name,
-                "stored_name": item.stored_name,
-                "extension": item.extension,
-                "size_bytes": item.size_bytes,
-                "sha256": item.sha256,
-                "reused_existing": item.reused_existing,
-            }
-            for item in saved
-        ],
-        "renders": renders,
-        "render_results": rendered,
-        "warnings": warnings,
-        "manual_instruction": manual_instruction,
-    }
+        # Include every available preview, including ones reused by an idempotent
+        # upload.  Paths are never disclosed; clients receive scoped URLs.
+        renders = []
+        for path in sorted(
+            workspace.renders_dir.glob("*.png"), key=lambda value: value.name.lower()
+        ):
+            renders.append({"name": path.name, "url": _render_url(workspace.part_id, path.name)})
+
+        return {
+            "part_id": workspace.part_id,
+            "created": True,
+            "files": [
+                {
+                    "original_name": item.original_name,
+                    "stored_name": item.stored_name,
+                    "extension": item.extension,
+                    "size_bytes": item.size_bytes,
+                    "sha256": item.sha256,
+                    "reused_existing": item.reused_existing,
+                }
+                for item in saved
+            ],
+            "renders": renders,
+            "render_results": rendered,
+            "warnings": warnings,
+            "manual_instruction": manual_instruction,
+        }
 
 
 __all__ = ["router", "render_saved_files", "save_uploaded_files"]

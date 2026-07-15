@@ -32,6 +32,14 @@ def _path_env(name: str, default: str) -> Path:
     return path.resolve() if path.is_absolute() else (ROOT_DIR / path).resolve()
 
 
+def _optional_path_env(name: str) -> Path | None:
+    value = os.getenv(name)
+    if not value or not value.strip():
+        return None
+    path = Path(value.strip()).expanduser()
+    return path.resolve() if path.is_absolute() else (ROOT_DIR / path).resolve()
+
+
 class Settings(BaseModel):
     """Validated process configuration.
 
@@ -49,6 +57,27 @@ class Settings(BaseModel):
         )
     )
     tesseract_cmd: str | None = Field(default_factory=lambda: os.getenv("TESSERACT_CMD") or None)
+    ocr_timeout_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("OCR_TIMEOUT_SECONDS", "30")), ge=1, le=300
+    )
+    ocr_total_timeout_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("OCR_TOTAL_TIMEOUT_SECONDS", "120")),
+        ge=1,
+        le=1800,
+    )
+    ocr_max_dimension_crops: int = Field(
+        default_factory=lambda: int(os.getenv("OCR_MAX_DIMENSION_CROPS", "200")),
+        ge=0,
+        le=2000,
+    )
+    ocr_max_total_pixels: int = Field(
+        default_factory=lambda: int(os.getenv("OCR_MAX_TOTAL_PIXELS", "50000000")),
+        ge=1,
+        le=2_000_000_000,
+    )
+    ocr_max_tokens: int = Field(
+        default_factory=lambda: int(os.getenv("OCR_MAX_TOKENS", "5000")), ge=1, le=100_000
+    )
 
     anthropic_api_key: str | None = Field(
         default_factory=lambda: os.getenv("ANTHROPIC_API_KEY") or None
@@ -66,11 +95,18 @@ class Settings(BaseModel):
     max_image_long_edge: int = Field(
         default_factory=lambda: int(os.getenv("MAX_IMAGE_LONG_EDGE", "2576")), ge=512, le=8000
     )
+    cap_pdf_long_edge: bool = Field(default_factory=lambda: _bool_env("CAP_PDF_LONG_EDGE", True))
+    max_pdf_pages: int = Field(
+        default_factory=lambda: int(os.getenv("MAX_PDF_PAGES", "25")), ge=1, le=500
+    )
     arbitration_max_rounds: int = Field(
         default_factory=lambda: int(os.getenv("ARBITRATION_MAX_ROUNDS", "2")), ge=0, le=5
     )
     commit_mode: bool = Field(default_factory=lambda: _bool_env("COMMIT_MODE", True))
     strict_gate: bool = Field(default_factory=lambda: _bool_env("STRICT_GATE", False))
+    macro_advisory_max_calls: int = Field(
+        default_factory=lambda: int(os.getenv("MACRO_ADVISORY_MAX_CALLS", "5")), ge=0, le=100
+    )
     enable_hole_wizard: bool = Field(
         default_factory=lambda: _bool_env("MTI_ENABLE_HOLE_WIZARD", False)
     )
@@ -78,6 +114,15 @@ class Settings(BaseModel):
         default_factory=lambda: _bool_env(
             "MTI_ENABLE_SOLIDWORKS_BUILD", platform.system() == "Windows"
         )
+    )
+    macro_project: Path | None = Field(
+        default_factory=lambda: _optional_path_env("SOLIDWORKS_MACRO_PROJECT")
+    )
+    macro_project_sha256: str | None = Field(
+        default_factory=lambda: os.getenv("SOLIDWORKS_MACRO_PROJECT_SHA256") or None
+    )
+    macro_project_build_plan_hash: str | None = Field(
+        default_factory=lambda: os.getenv("SOLIDWORKS_MACRO_BUILD_PLAN_SHA256") or None
     )
     max_upload_mb: int = Field(
         default_factory=lambda: int(os.getenv("MAX_UPLOAD_MB", "100")), ge=1, le=2048
@@ -128,7 +173,12 @@ class Settings(BaseModel):
             )
         if not self.openai_api_key:
             warnings.append(
-                "Missing OPENAI_API_KEY in .env: Codex review is skipped and macros use deterministic assembly."
+                "Missing OPENAI_API_KEY in .env: independent Codex drawing review is skipped; "
+                + (
+                    "Claude will perform advisory S4 macro review."
+                    if self.anthropic_api_key
+                    else "S4 advisory model review is also skipped."
+                )
             )
         return warnings
 

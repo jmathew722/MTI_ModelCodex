@@ -236,7 +236,7 @@
                 </div>
               </details>
               <article class="stage-row" data-stage="S3"><span class="stage-dot queued"></span><span class="stage-code">S3</span><div><strong>Deterministic resolution</strong><p>Waiting</p></div><time>—</time></article>
-              <article class="stage-row" data-stage="S4"><span class="stage-dot queued"></span><span class="stage-code">S4</span><div><strong>Codex macro generation</strong><p>Waiting</p></div><time>—</time></article>
+              <article class="stage-row" data-stage="S4"><span class="stage-dot queued"></span><span class="stage-code">S4</span><div><strong>Verified macro generation</strong><p>Waiting</p></div><time>—</time></article>
               <article class="stage-row" data-stage="S5"><span class="stage-dot queued"></span><span class="stage-code">S5</span><div><strong>Headless prevalidation</strong><p>Waiting</p></div><time>—</time></article>
               <article class="stage-row" data-stage="S6"><span class="stage-dot queued"></span><span class="stage-code">S6</span><div><strong>SolidWorks COM build</strong><p>Waiting</p></div><time>—</time></article>
               <article class="stage-row" data-stage="S7"><span class="stage-dot queued"></span><span class="stage-code">S7</span><div><strong>Verify &amp; report</strong><p>Waiting</p></div><time>—</time></article>
@@ -248,12 +248,12 @@
             <h1 id="costHeading">Cost meter</h1>
             <div class="cost-total"><span>Combined run cost</span><strong id="combinedCost">$0.0000</strong></div>
             <div class="provider-cost">
-              <div><span class="provider-mark claude">C</span><span><strong>Anthropic</strong><small>Extraction + arbitration</small></span></div>
+              <div><span class="provider-mark claude">C</span><span><strong>Anthropic</strong><small>Extraction + arbitration + S4 fallback</small></span></div>
               <strong id="anthropicCost">$0.0000</strong>
               <dl><div><dt>Input</dt><dd id="anthropicInput">0</dd></div><div><dt>Output</dt><dd id="anthropicOutput">0</dd></div></dl>
             </div>
             <div class="provider-cost">
-              <div><span class="provider-mark openai">O</span><span><strong>OpenAI</strong><small>Review + macro assembly</small></span></div>
+              <div><span class="provider-mark openai">O</span><span><strong>OpenAI</strong><small>Drawing review + preferred S4 review</small></span></div>
               <strong id="openaiCost">$0.0000</strong>
               <dl><div><dt>Input</dt><dd id="openaiInput">0</dd></div><div><dt>Output</dt><dd id="openaiOutput">0</dd></div></dl>
             </div>

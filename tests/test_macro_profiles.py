@@ -82,7 +82,7 @@ def test_blind_rectangle_uses_plan_depth_and_base_offset(tmp_path: Path) -> None
         "base_thickness": "0.5",
     }
     macro = (part / "output" / "macros" / record["name"]).read_text("utf-8")
-    assert 'D2P_CutBlind(swModel, CDbl("0.2") * INCH_TO_M, CDbl("0.5") * INCH_TO_M)' in macro
+    assert 'D2P_CutBlind(swModel, Val("0.2") * INCH_TO_M, Val("0.5") * INCH_TO_M)' in macro
 
     changed = copy.deepcopy(plan)
     changed["build_order"][1]["end_condition"] = "thru_all"

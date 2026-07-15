@@ -14,7 +14,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import FileResponse
 
-from server.deps import get_parts_root, require_part_idle, safe_child, safe_part_dir
+from server.deps import get_parts_root, part_mutation_lease, safe_child, safe_part_dir
 from server.routes.artifacts import catalog_artifacts
 from server.sessions import STAGE_LABELS, registry
 
@@ -291,18 +291,18 @@ async def get_part(part_id: str, request: Request) -> dict[str, Any]:
 @router.patch("/parts/{part_id}")
 async def update_part_label(part_id: str, request: Request) -> dict[str, Any]:
     part = safe_part_dir(request, part_id)
-    require_part_idle(part_id)
-    try:
-        payload = await request.json()
-    except Exception as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Expected a JSON body") from exc
-    name = str(payload.get("name") or payload.get("display_name") or "").strip()
-    if not name:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "A display name is required")
-    if len(name) > 120 or any(ord(character) < 32 for character in name):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Display name is invalid")
-    _atomic_text(part / "display_name.txt", name + "\n")
-    return {"part_id": part_id, "name": name}
+    with part_mutation_lease(part_id, "display-name update"):
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Expected a JSON body") from exc
+        name = str(payload.get("name") or payload.get("display_name") or "").strip()
+        if not name:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "A display name is required")
+        if len(name) > 120 or any(ord(character) < 32 for character in name):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Display name is invalid")
+        _atomic_text(part / "display_name.txt", name + "\n")
+        return {"part_id": part_id, "name": name}
 
 
 def _usage_summary(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
@@ -600,8 +600,20 @@ def _table_rows(
 async def part_summary(part_id: str, request: Request) -> dict[str, Any]:
     part = safe_part_dir(request, part_id)
     output = part / "output"
-    raw_path = _find(output, [f"{part_id}_extraction.json"], "_extraction")
+    canonical_path = _find(output, [f"{part_id}_extraction.json"], "_extraction")
+    extraction_source = _read_json(output / "extraction_source.json", {})
+    active_path: Path | None = None
+    if isinstance(extraction_source, Mapping):
+        active = extraction_source.get("active")
+        artifact = active.get("artifact") if isinstance(active, Mapping) else None
+        if isinstance(artifact, str) and artifact:
+            try:
+                active_path = safe_child(output, artifact)
+            except HTTPException:
+                active_path = None
+    raw_path = active_path or canonical_path
     amended_path = _find(output, [f"{part_id}_extraction_amended.json"], "_extraction_amended")
+    extraction_canonical = _unwrap(_read_json(canonical_path, {}), "extraction") or {}
     extraction_raw = _unwrap(_read_json(raw_path, {}), "extraction") or {}
     extraction_amended = _unwrap(_read_json(amended_path, {}), "extraction") or {}
     extraction = extraction_amended or extraction_raw
@@ -704,6 +716,8 @@ async def part_summary(part_id: str, request: Request) -> dict[str, Any]:
         "must_meet_spec": _read_text(part / "must_meet_spec.txt"),
         "extraction": extraction,
         "extraction_raw": extraction_raw,
+        "extraction_canonical": extraction_canonical,
+        "extraction_source": extraction_source,
         "extraction_amended": extraction_amended or None,
         "resolved": resolved,
         "dispositions": dispositions_raw,
@@ -741,25 +755,25 @@ async def get_spec(part_id: str, request: Request) -> dict[str, str]:
 @router.post("/parts/{part_id}/spec")
 async def save_spec(part_id: str, request: Request) -> dict[str, Any]:
     part = safe_part_dir(request, part_id)
-    require_part_idle(part_id)
-    content_type = request.headers.get("content-type", "")
-    if "application/json" in content_type:
-        try:
-            payload = await request.json()
-            text = str(payload.get("text") or payload.get("spec") or "")
-        except Exception as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid JSON body") from exc
-    else:
-        body = await request.body()
-        try:
-            text = body.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Spec must be UTF-8 text") from exc
-    if len(text.encode("utf-8")) > 100_000:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Spec exceeds 100 KB")
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    _atomic_text(part / "must_meet_spec.txt", normalized + ("\n" if normalized else ""))
-    return {"part_id": part_id, "saved": True, "text": normalized}
+    with part_mutation_lease(part_id, "must-meet specification update"):
+        content_type = request.headers.get("content-type", "")
+        if "application/json" in content_type:
+            try:
+                payload = await request.json()
+                text = str(payload.get("text") or payload.get("spec") or "")
+            except Exception as exc:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid JSON body") from exc
+        else:
+            body = await request.body()
+            try:
+                text = body.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "Spec must be UTF-8 text") from exc
+        if len(text.encode("utf-8")) > 100_000:
+            raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Spec exceeds 100 KB")
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+        _atomic_text(part / "must_meet_spec.txt", normalized + ("\n" if normalized else ""))
+        return {"part_id": part_id, "saved": True, "text": normalized}
 
 
 @router.get("/parts/{part_id}/review")

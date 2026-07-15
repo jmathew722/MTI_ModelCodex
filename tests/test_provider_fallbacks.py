@@ -5,10 +5,33 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel, ConfigDict, ValidationError
 
-from pipeline.claude_extract import extract_drawing
+from pipeline.claude_extract import _validate_tool_payload, extract_drawing
 from pipeline.codex_review import review_extraction
 from pipeline.config import Settings
+
+
+def test_claude_payload_repair_drops_only_schema_forbidden_extra_fields() -> None:
+    class Item(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        name: str
+
+    class Payload(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        items: list[Item]
+
+    result = _validate_tool_payload(
+        Payload,
+        {"items": [{"name": "hole callout", ".218 DR. THRU": ".218 DR. THRU"}]},
+    )
+
+    assert result["items"] == [{"name": "hole callout"}]
+    assert "items.0..218 DR. THRU" in result["extraction_warnings"][0]
+    with pytest.raises(ValidationError):
+        _validate_tool_payload(Payload, {"items": [{}]})
 
 
 def test_existing_extraction_is_explicitly_reused_without_anthropic_key(tmp_path: Path) -> None:
@@ -21,9 +44,13 @@ def test_existing_extraction_is_explicitly_reused_without_anthropic_key(tmp_path
         part,
         [tmp_path / "render.png"],
         reuse_existing=True,
+        input_hash="legacy-test-input",
+        allow_unbound_reuse=True,
         settings=Settings(parts_dir=tmp_path, anthropic_api_key=None, openai_api_key=None),
     )
-    assert result == expected
+    assert result["part_id"] == expected["part_id"]
+    assert result["features"] == expected["features"]
+    assert result["dimensions"] == expected["dimensions"]
 
 
 def test_codex_review_skip_is_explicit_and_nonblocking(tmp_path: Path) -> None:
