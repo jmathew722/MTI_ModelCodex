@@ -1,0 +1,8 @@
+three.js r161 / npm three@0.161.0
+
+Vendored files:
+- build/three.module.js
+- examples/jsm/loaders/STLLoader.js
+- examples/jsm/controls/OrbitControls.js
+
+License: THREE_LICENSE.txt

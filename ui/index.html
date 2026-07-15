@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#111318">
+    <title>DRAW2PART — Drawing to SolidWorks</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/vendor/three.module.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to workspace</a>
+
+    <header class="topbar">
+      <a class="brand" href="#input" aria-label="Draw2Part home">
+        <span class="brand-mark" aria-hidden="true">D2P</span>
+        <span>
+          <strong>DRAW2PART</strong>
+          <small>DRAWING → SOLIDWORKS</small>
+        </span>
+      </a>
+      <div class="topbar-context">
+        <label class="part-selector-label" for="partSelector">Active part</label>
+        <select id="partSelector" class="part-selector" aria-label="Active part">
+          <option value="">No part selected</option>
+        </select>
+        <span id="runStatus" class="status-pill neutral" role="status">IDLE</span>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Draw2Part workflow">
+      <div class="tabs-inner" role="tablist" aria-orientation="horizontal">
+        <button id="tabInput" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="panelInput" data-tab="input">
+          <span class="tab-number">01</span> Input &amp; Preview
+        </button>
+        <button id="tabRun" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panelRun" data-tab="run" tabindex="-1">
+          <span class="tab-number">02</span> Run Pipeline
+        </button>
+        <button id="tabOutputs" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panelOutputs" data-tab="outputs" tabindex="-1">
+          <span class="tab-number">03</span> Outputs
+        </button>
+      </div>
+    </nav>
+
+    <div id="configBanner" class="config-banner" role="status" hidden>
+      <div><strong>Configuration notice</strong><span id="configBannerText"></span></div>
+      <button id="dismissBanner" class="icon-button" type="button" aria-label="Dismiss configuration notice">×</button>
+    </div>
+
+    <main id="main-content" class="workspace">
+      <section id="panelInput" class="tab-panel" role="tabpanel" aria-labelledby="tabInput" data-panel="input">
+        <section class="upload-card card" aria-labelledby="uploadHeading">
+          <div class="upload-intro">
+            <p class="eyebrow">SOURCE DRAWINGS</p>
+            <h1 id="uploadHeading">Bring the drawing set into one part workspace.</h1>
+            <p>Files are saved verbatim before any model call. Add a drawing or a folder of labeled orthographic views.</p>
+            <div class="format-chips" aria-label="Accepted formats">
+              <span>PDF</span><span>PNG / JPG</span><span>DWG</span><span>DXF</span><span>eDrawings</span>
+            </div>
+          </div>
+          <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-describedby="dropHint">
+            <div class="drop-glyph" aria-hidden="true">＋</div>
+            <strong>Drop a drawing or view folder</strong>
+            <span id="dropHint">or choose from this computer</span>
+            <div class="upload-actions">
+              <button id="chooseFiles" class="button secondary" type="button">Choose files</button>
+              <button id="chooseFolder" class="button quiet" type="button">Choose folder</button>
+            </div>
+            <input id="fileInput" type="file" hidden multiple accept=".pdf,.png,.jpg,.jpeg,.dwg,.dxf,.edrw,.eprt,.easm">
+            <input id="folderInput" type="file" hidden multiple webkitdirectory directory accept="image/png,image/jpeg,.pdf,.dwg,.dxf">
+          </div>
+          <div id="uploadNotice" class="inline-notice" role="status" hidden></div>
+        </section>
+
+        <section class="part-strip-section" aria-labelledby="partStripHeading">
+          <div class="section-heading compact">
+            <div>
+              <p class="eyebrow">PART WORKSPACES</p>
+              <h2 id="partStripHeading">Saved parts</h2>
+            </div>
+            <span id="partCount" class="count-badge">0</span>
+          </div>
+          <div id="partStrip" class="part-strip" aria-live="polite">
+            <div class="strip-empty">Uploaded parts will appear here.</div>
+          </div>
+        </section>
+
+        <section id="previewWorkbench" class="preview-workbench card" aria-label="Drawing and model preview">
+          <article class="viewer-panel drawing-panel">
+            <header class="viewer-header">
+              <div>
+                <p class="eyebrow">DRAWING VIEWER</p>
+                <h2 id="drawingTitle">No drawing</h2>
+              </div>
+              <div class="viewer-tools" aria-label="Drawing viewer controls">
+                <button id="zoomOut" class="tool-button" type="button" aria-label="Zoom out">−</button>
+                <button id="zoomReset" class="tool-button wide" type="button">Fit</button>
+                <button id="zoomIn" class="tool-button" type="button" aria-label="Zoom in">＋</button>
+                <label class="overlay-control">
+                  <input id="overlayToggle" type="checkbox">
+                  <span>Extraction overlay</span>
+                </label>
+              </div>
+            </header>
+            <div id="renderTabs" class="view-tabs" role="tablist" aria-label="Drawing views"></div>
+            <div id="drawingViewport" class="drawing-viewport">
+              <div id="drawingEmpty" class="viewer-empty">
+                <span class="empty-icon" aria-hidden="true">⌑</span>
+                <strong>Drop a drawing to begin</strong>
+                <span>Normalized views will appear here.</span>
+              </div>
+              <div id="drawingStage" class="drawing-stage" hidden>
+                <img id="drawingImage" alt="Selected engineering drawing view" draggable="false">
+                <svg id="extractionOverlay" class="extraction-overlay" aria-hidden="true"></svg>
+              </div>
+              <div class="zoom-readout" id="zoomReadout" hidden>100%</div>
+            </div>
+          </article>
+
+          <div id="splitDivider" class="split-divider" role="separator" aria-orientation="vertical" aria-label="Resize drawing and model panes" tabindex="0"></div>
+
+          <article class="viewer-panel model-panel">
+            <header class="viewer-header">
+              <div>
+                <p class="eyebrow">SOLID PREVIEW</p>
+                <h2 id="modelTitle">No model</h2>
+              </div>
+              <button id="frameModel" class="tool-button wide" type="button" disabled>Frame model</button>
+            </header>
+            <div id="modelViewport" class="model-viewport">
+              <div id="modelEmpty" class="viewer-empty">
+                <span class="empty-icon model-icon" aria-hidden="true">◇</span>
+                <strong>Model appears here after prevalidation</strong>
+                <span>S5 produces a watertight STL on any OS.</span>
+              </div>
+              <canvas id="modelCanvas" aria-label="Interactive STL model viewer" hidden></canvas>
+              <div id="modelAxis" class="axis-triad" aria-hidden="true" hidden><b class="axis-x">X</b><b class="axis-y">Y</b><b class="axis-z">Z</b></div>
+              <div id="modelFallback" class="viewer-fallback" hidden></div>
+            </div>
+            <footer class="viewer-caption">
+              <span class="caption-dot"></span>
+              <span id="modelCaption">Waiting for prevalidation.stl</span>
+            </footer>
+          </article>
+        </section>
+
+        <details class="spec-card card">
+          <summary>
+            <span>
+              <span class="eyebrow">OPTIONAL DESIGN CONSTRAINT</span>
+              <strong>Must-meet requirements</strong>
+            </span>
+            <span class="summary-hint">Added to extraction and final verification</span>
+          </summary>
+          <div class="spec-body">
+            <label for="specText">Requirements for the selected part</label>
+            <textarea id="specText" rows="6" maxlength="100000" placeholder="Example: Overall width must be 4.000 ±0.005 in. All four mounting holes must remain through-all."></textarea>
+            <div class="form-footer">
+              <span id="specStatus" role="status">Select a part to save a spec.</span>
+              <button id="saveSpec" class="button secondary" type="button" disabled>Save requirements</button>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <section id="panelRun" class="tab-panel" role="tabpanel" aria-labelledby="tabRun" data-panel="run" hidden>
+        <div class="run-layout">
+          <aside class="run-controls card" aria-labelledby="runControlsHeading">
+            <p class="eyebrow">RUN CONTROL</p>
+            <h1 id="runControlsHeading">Pipeline scope</h1>
+            <fieldset class="scope-options">
+              <legend class="sr-only">Run scope</legend>
+              <label class="radio-card">
+                <input type="radio" name="runScope" value="selected" checked>
+                <span><strong>Selected part</strong><small id="selectedScopeName">No part selected</small></span>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="runScope" value="all">
+                <span><strong>All saved parts</strong><small id="allScopeCount">0 workspaces</small></span>
+              </label>
+            </fieldset>
+
+            <div class="control-group">
+              <h2>Resolution options</h2>
+              <label class="switch-row">
+                <span><strong>Commit mode</strong><small>Always resolve an approximate complete model</small></span>
+                <input id="commitMode" type="checkbox" role="switch" checked>
+              </label>
+              <label class="switch-row">
+                <span><strong>Strict gate</strong><small>Stop before CAD when a mechanical gate fails</small></span>
+                <input id="strictGate" type="checkbox" role="switch">
+              </label>
+              <label class="switch-row">
+                <span><strong>Reuse extraction</strong><small>Use immutable S1 JSON when inputs match</small></span>
+                <input id="reuseExtraction" type="checkbox" role="switch" checked>
+              </label>
+              <label class="select-row" for="arbitrationRounds">
+                <span><strong>Arbitration rounds</strong><small>Bounded Claude review loop</small></span>
+                <select id="arbitrationRounds">
+                  <option value="0">0</option><option value="1">1</option><option value="2" selected>2</option>
+                  <option value="3">3</option><option value="4">4</option><option value="5">5</option>
+                </select>
+              </label>
+            </div>
+
+            <button id="runPipeline" class="button primary run-button" type="button" disabled>
+              <span class="run-icon" aria-hidden="true">▶</span> RUN PIPELINE
+            </button>
+            <p id="runDisabledReason" class="button-reason">Add a drawing in Tab 1.</p>
+          </aside>
+
+          <section class="stage-board card" aria-labelledby="stageBoardHeading">
+            <header class="board-header">
+              <div>
+                <p class="eyebrow">LIVE EXECUTION</p>
+                <h1 id="stageBoardHeading">Stage board</h1>
+              </div>
+              <span id="activeRunId" class="mono muted">NO ACTIVE RUN</span>
+            </header>
+            <div id="stageRows" class="stage-rows">
+              <article class="stage-row" data-stage="S0"><span class="stage-dot queued"></span><span class="stage-code">S0</span><div><strong>Ingest &amp; render</strong><p>Waiting</p></div><time>—</time></article>
+              <article class="stage-row" data-stage="S1"><span class="stage-dot queued"></span><span class="stage-code">S1</span><div><strong>Claude extraction</strong><p>Waiting</p></div><time>—</time></article>
+              <details class="stage-expand" open>
+                <summary class="stage-row" data-stage="S2"><span class="stage-dot queued"></span><span class="stage-code">S2</span><div><strong>Codex review gate</strong><p>Waiting</p></div><time>—</time><span class="chevron">⌄</span></summary>
+                <div class="substage-list">
+                  <div data-substage="S2A"><span class="mini-dot"></span><strong>OCR baseline</strong><span>Waiting for token scan</span></div>
+                  <div data-substage="S2B"><span class="mini-dot"></span><strong>Codex cross-check</strong><span>Waiting for findings</span></div>
+                  <div data-substage="S2C"><span class="mini-dot"></span><strong>Claude arbitration</strong><span>Waiting for disputes</span></div>
+                </div>
+              </details>
+              <article class="stage-row" data-stage="S3"><span class="stage-dot queued"></span><span class="stage-code">S3</span><div><strong>Deterministic resolution</strong><p>Waiting</p></div><time>—</time></article>
+              <article class="stage-row" data-stage="S4"><span class="stage-dot queued"></span><span class="stage-code">S4</span><div><strong>Verified macro generation</strong><p>Waiting</p></div><time>—</time></article>
+              <article class="stage-row" data-stage="S5"><span class="stage-dot queued"></span><span class="stage-code">S5</span><div><strong>Headless prevalidation</strong><p>Waiting</p></div><time>—</time></article>
+              <article class="stage-row" data-stage="S6"><span class="stage-dot queued"></span><span class="stage-code">S6</span><div><strong>SolidWorks COM build</strong><p>Waiting</p></div><time>—</time></article>
+              <article class="stage-row" data-stage="S7"><span class="stage-dot queued"></span><span class="stage-code">S7</span><div><strong>Verify &amp; report</strong><p>Waiting</p></div><time>—</time></article>
+            </div>
+          </section>
+
+          <aside class="cost-meter card" aria-labelledby="costHeading">
+            <p class="eyebrow">API USAGE</p>
+            <h1 id="costHeading">Cost meter</h1>
+            <div class="cost-total"><span>Combined run cost</span><strong id="combinedCost">$0.0000</strong></div>
+            <div class="provider-cost">
+              <div><span class="provider-mark claude">C</span><span><strong>Anthropic</strong><small>Extraction + arbitration + S4 fallback</small></span></div>
+              <strong id="anthropicCost">$0.0000</strong>
+              <dl><div><dt>Input</dt><dd id="anthropicInput">0</dd></div><div><dt>Output</dt><dd id="anthropicOutput">0</dd></div></dl>
+            </div>
+            <div class="provider-cost">
+              <div><span class="provider-mark openai">O</span><span><strong>OpenAI</strong><small>Drawing review + preferred S4 review</small></span></div>
+              <strong id="openaiCost">$0.0000</strong>
+              <dl><div><dt>Input</dt><dd id="openaiInput">0</dd></div><div><dt>Output</dt><dd id="openaiOutput">0</dd></div></dl>
+            </div>
+            <div id="cacheNotes" class="cache-notes">
+              <strong>Cache activity</strong>
+              <p>No cache events yet.</p>
+            </div>
+            <p class="cost-footnote">Costs are calculated from provider token usage and the configured rate card.</p>
+          </aside>
+        </div>
+      </section>
+
+      <section id="panelOutputs" class="tab-panel" role="tabpanel" aria-labelledby="tabOutputs" data-panel="outputs" hidden>
+        <div id="outputsEmpty" class="outputs-empty card">
+          <span class="empty-icon" aria-hidden="true">▤</span>
+          <h1>No output data yet</h1>
+          <p>Run the pipeline for a selected part. Extraction, build plan, artifacts, and the model-to-model audit trail will appear here.</p>
+          <button class="button secondary" type="button" data-go-tab="run">Open Run Pipeline</button>
+        </div>
+
+        <div id="outputsContent" hidden>
+          <header class="output-header card">
+            <div>
+              <p class="eyebrow">PART OUTCOME</p>
+              <h1 id="outputPartName">—</h1>
+              <span id="outputStatus" class="status-pill neutral">AWAITING RUN</span>
+            </div>
+            <dl class="output-metrics">
+              <div><dt>Envelope</dt><dd id="metricEnvelope">—</dd></div>
+              <div><dt>Features</dt><dd id="metricFeatures">0</dd></div>
+              <div><dt>Open flags</dt><dd id="metricFlags">0</dd></div>
+              <div><dt>Run cost</dt><dd id="metricCost">$0.0000</dd></div>
+            </dl>
+            <button class="button quiet print-button" type="button" id="printOutputs">Print review</button>
+          </header>
+
+          <section class="output-section card" aria-labelledby="extractedHeading">
+            <header class="section-heading">
+              <div><p class="eyebrow">SOURCE TRUTH</p><h2 id="extractedHeading">Extracted Features &amp; Dimensions</h2></div>
+              <span id="extractedCount" class="count-badge">0</span>
+            </header>
+            <div class="table-wrap">
+              <table id="extractedTable" class="data-table">
+                <thead><tr>
+                  <th><button type="button" data-sort="id">ID</button></th>
+                  <th><button type="button" data-sort="type">Type</button></th>
+                  <th><button type="button" data-sort="size">Size</button></th>
+                  <th><button type="button" data-sort="position">Position</button></th>
+                  <th><button type="button" data-sort="basis">Basis</button></th>
+                  <th class="numeric"><button type="button" data-sort="quantity">Qty</button></th>
+                  <th><button type="button" data-sort="status">Status</button></th>
+                </tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="output-section card" aria-labelledby="buildPlanHeading">
+            <header class="section-heading">
+              <div><p class="eyebrow">DETERMINISTIC CAD SEQUENCE</p><h2 id="buildPlanHeading">Build Plan</h2></div>
+              <span id="buildCount" class="count-badge">0</span>
+            </header>
+            <div class="table-wrap">
+              <table id="buildTable" class="data-table">
+                <thead><tr>
+                  <th class="numeric"><button type="button" data-sort="step_number">Step</button></th>
+                  <th><button type="button" data-sort="feature_id">Feature</button></th>
+                  <th><button type="button" data-sort="stage">Stage</button></th>
+                  <th><button type="button" data-sort="operation">Operation</button></th>
+                  <th><button type="button" data-sort="key_values">Key values</button></th>
+                  <th><button type="button" data-sort="placement">Placement</button></th>
+                  <th><button type="button" data-sort="result">Result</button></th>
+                </tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="artifact-section card" aria-labelledby="artifactHeading">
+            <header class="section-heading"><div><p class="eyebrow">DELIVERABLES</p><h2 id="artifactHeading">Artifact dock</h2></div></header>
+            <div id="artifactDock" class="artifact-dock"></div>
+          </section>
+
+          <section class="review-section card" aria-labelledby="reviewHeading">
+            <header class="section-heading">
+              <div><p class="eyebrow">MODEL-TO-MODEL AUDIT TRAIL</p><h2 id="reviewHeading">Codex challenges &amp; Claude rulings</h2></div>
+              <span id="reviewCount" class="count-badge">0</span>
+            </header>
+            <div id="reviewPanel"></div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

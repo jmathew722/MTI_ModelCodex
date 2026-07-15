@@ -1,0 +1,18 @@
+anthropic>=0.69.0
+cadquery>=2.5.2; python_version < "3.14"
+ezdxf>=1.4.2
+fastapi>=0.116.0
+matplotlib>=3.10.0
+networkx>=3.2
+opencv-python-headless>=4.12.0
+openai>=2.0.0
+Pillow>=11.0.0
+pydantic>=2.11.0
+PyMuPDF>=1.26.0
+python-dotenv>=1.1.0
+python-multipart>=0.0.20
+pytesseract>=0.3.13
+pywin32>=310; platform_system == "Windows"
+rtree>=1.4.0
+trimesh>=4.7.0
+uvicorn[standard]>=0.35.0

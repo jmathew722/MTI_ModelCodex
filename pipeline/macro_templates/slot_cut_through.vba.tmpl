@@ -1,0 +1,12 @@
+' D2P_FRAGMENT_BEGIN %%FRAGMENT_ID
+' D2P_LITERAL %%FID x1 %%X1_IN
+' D2P_LITERAL %%FID y1 %%Y1_IN
+' D2P_LITERAL %%FID x2 %%X2_IN
+' D2P_LITERAL %%FID y2 %%Y2_IN
+' D2P_LITERAL %%FID width %%WIDTH_IN
+Call D2P_SelectFrontPlane(swModel)
+swModel.SketchManager.InsertSketch True
+Set swSegment = swModel.SketchManager.CreateSketchSlot(0, 1, Val("%%WIDTH_IN") * INCH_TO_M, Val("%%X1_IN") * INCH_TO_M, Val("%%Y1_IN") * INCH_TO_M, 0#, Val("%%X2_IN") * INCH_TO_M, Val("%%Y2_IN") * INCH_TO_M, 0#, 0#, 0#, 0#, 1, False) ' D2P_GEOMETRY %%FID
+swModel.SketchManager.InsertSketch True
+Set swFeat = D2P_CutThroughAll(swModel) ' D2P_VERIFIED_API %%FID
+' D2P_FRAGMENT_END %%FRAGMENT_ID

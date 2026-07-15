@@ -1,0 +1,5 @@
+' D2P_FRAGMENT_BEGIN %%FRAGMENT_ID
+' D2P_LITERAL %%FID thickness %%THICKNESS_IN
+swModel.SketchManager.InsertSketch True
+Set swFeat = D2P_ExtrudeBoss(swModel, Val("%%THICKNESS_IN") * INCH_TO_M) ' D2P_VERIFIED_API %%FID
+' D2P_FRAGMENT_END %%FRAGMENT_ID
